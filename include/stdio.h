@@ -59,6 +59,14 @@ typedef union _G_fpos64_t {
 	double __align;
 } fpos_t;
 
+#if defined(__RUNNER_SUBOS__) && !defined(__RUNNER_BUILDING_LIBC__)
+FILE *__runner_stdin(void);
+FILE *__runner_stdout(void);
+FILE *__runner_stderr(void);
+#define stdin  (__runner_stdin())
+#define stdout (__runner_stdout())
+#define stderr (__runner_stderr())
+#else
 extern FILE *const stdin;
 extern FILE *const stdout;
 extern FILE *const stderr;
@@ -66,6 +74,7 @@ extern FILE *const stderr;
 #define stdin  (stdin)
 #define stdout (stdout)
 #define stderr (stderr)
+#endif
 
 FILE *fopen(const char *__restrict, const char *__restrict);
 FILE *freopen(const char *__restrict, const char *__restrict, FILE *__restrict);
