@@ -39,14 +39,37 @@ static char  g_crt_arg_storage[RUNNER_CRT_MAX_ARGS][RUNNER_CRT_MAX_ARGLEN];
 static char *g_crt_argv[RUNNER_CRT_MAX_ARGS + 2];
 static char  g_crt_progname[] = "app.ran";
 
-static void (*g_crt_atexit[RUNNER_CRT_MAX_ATEXIT])(void);
-static int    g_crt_atexit_count = 0;
+typedef struct {
+	void (*fn_cxa)(void *);
+	void (*fn_atexit)(void);
+	void  *arg;
+} runner_atexit_entry_t;
+
+static runner_atexit_entry_t g_crt_atexit[RUNNER_CRT_MAX_ATEXIT];
+static int g_crt_atexit_count = 0;
+
+void *__dso_handle = (void *)0;
 
 __attribute__((visibility("default")))
 int atexit(void (*fn)(void))
 {
 	if (!fn || g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) return -1;
-	g_crt_atexit[g_crt_atexit_count++] = fn;
+	g_crt_atexit[g_crt_atexit_count].fn_cxa    = (void (*)(void *))0;
+	g_crt_atexit[g_crt_atexit_count].fn_atexit = fn;
+	g_crt_atexit[g_crt_atexit_count].arg       = (void *)0;
+	g_crt_atexit_count++;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+int __cxa_atexit(void (*fn)(void *), void *arg, void *dso)
+{
+	(void)dso;
+	if (!fn || g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) return -1;
+	g_crt_atexit[g_crt_atexit_count].fn_cxa    = fn;
+	g_crt_atexit[g_crt_atexit_count].fn_atexit = (void (*)(void))0;
+	g_crt_atexit[g_crt_atexit_count].arg       = arg;
+	g_crt_atexit_count++;
 	return 0;
 }
 
@@ -80,8 +103,9 @@ int _start(void)
 	}
 
 	while (g_crt_atexit_count > 0) {
-		void (*fn)(void) = g_crt_atexit[--g_crt_atexit_count];
-		if (fn) fn();
+		runner_atexit_entry_t e = g_crt_atexit[--g_crt_atexit_count];
+		if (e.fn_cxa)         e.fn_cxa(e.arg);
+		else if (e.fn_atexit) e.fn_atexit();
 	}
 
 	__runner_fini();
