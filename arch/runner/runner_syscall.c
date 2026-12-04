@@ -139,6 +139,13 @@ FILE *__runner_stderr(void)
 	return stderr;
 }
 
+__attribute__((visibility("default")))
+void __runner_fini(void)
+{
+	__funcs_on_exit();
+	fflush(0);
+}
+
 int __fe_getround(void) { return 0; }
 int __fe_raise_inexact(void) { return 0; }
 void _fini(void) {}
