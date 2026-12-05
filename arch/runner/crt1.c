@@ -24,9 +24,7 @@ extern int64_t rbc_sys_argc(void);
 __attribute__((import_module("System"), import_name("argvCopyMem")))
 extern int64_t rbc_sys_argv_copy_mem(int64_t index, int64_t dstPtr, int64_t maxLen);
 
-extern void __wasm_call_ctors(void);
-extern int  __main_argc_argv(int argc, char **argv) __attribute__((weak));
-extern int  __main_void(void) __attribute__((weak));
+extern int  main(int argc, char **argv);
 extern void __runner_fini(void);
 extern void *malloc(size_t size);
 extern void free(void *ptr);
@@ -251,31 +249,25 @@ __attribute__((visibility("default")))
 int _start(void)
 {
 	__runner_register_thread_entry((uint32_t)(uintptr_t)&__runner_thread_trampoline);
-	__wasm_call_ctors();
 
-	int rc = 0;
-	if (__main_argc_argv) {
-		int64_t raw_argc = rbc_sys_argc();
-		if (raw_argc < 0) raw_argc = 0;
-		if (raw_argc > RUNNER_CRT_MAX_ARGS) raw_argc = RUNNER_CRT_MAX_ARGS;
+	int64_t raw_argc = rbc_sys_argc();
+	if (raw_argc < 0) raw_argc = 0;
+	if (raw_argc > RUNNER_CRT_MAX_ARGS) raw_argc = RUNNER_CRT_MAX_ARGS;
 
-		int argc = 0;
-		g_crt_argv[argc++] = g_crt_progname;
+	int argc = 0;
+	g_crt_argv[argc++] = g_crt_progname;
 
-		for (int64_t i = 0; i < raw_argc; ++i) {
-			int64_t copied = rbc_sys_argv_copy_mem(
-				i,
-				(int64_t)(uintptr_t)g_crt_arg_storage[i],
-				(int64_t)RUNNER_CRT_MAX_ARGLEN);
-			if (copied >= 0) {
-				g_crt_argv[argc++] = g_crt_arg_storage[i];
-			}
+	for (int64_t i = 0; i < raw_argc; ++i) {
+		int64_t copied = rbc_sys_argv_copy_mem(
+			i,
+			(int64_t)(uintptr_t)g_crt_arg_storage[i],
+			(int64_t)RUNNER_CRT_MAX_ARGLEN);
+		if (copied >= 0) {
+			g_crt_argv[argc++] = g_crt_arg_storage[i];
 		}
-		g_crt_argv[argc] = (char *)0;
-		rc = __main_argc_argv(argc, g_crt_argv);
-	} else if (__main_void) {
-		rc = __main_void();
 	}
+	g_crt_argv[argc] = (char *)0;
+	int rc = main(argc, g_crt_argv);
 
 	__runner_run_tls_dtors();
 

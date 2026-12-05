@@ -26,6 +26,10 @@
 #include "libc.h"
 #include "pthread_impl.h"
 
+/* Native RBC64 linear memory intrinsics lowered by rbc-ld (OP_MemSize / OP_MemGrow) */
+extern size_t __rbc_memory_size(void);
+extern size_t __rbc_memory_grow(size_t pages);
+
 /* ============================================================================
  * Imports nativos hacia runner.core.ldl y runner.io.ldl
  * ============================================================================ */
@@ -189,8 +193,8 @@ void __runner_libc_init(void)
 uintptr_t __runner_get_tp(void)
 {
 	ensure_libc_init();
-	uint32_t tls = (uint32_t)rbc_thread_get_tls_ptr();
-	if (tls != 0) return (uintptr_t)tls;
+	uintptr_t tls = (uintptr_t)rbc_thread_get_tls_ptr();
+	if (tls != 0) return tls;
 	return (uintptr_t)((char *)&g_main_thread + sizeof(struct __pthread));
 }
 
@@ -221,10 +225,10 @@ int __runner_futex_wake(volatile int *addr, int count)
 }
 
 struct runner_thread_meta {
-	uint32_t  fn_slot;
+	uint64_t  fn_slot;
 	uintptr_t arg;
 	int64_t   vm_handle;
-	int       pad;
+	int64_t   pad;
 };
 
 int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attr, void *(*entry)(void *), void *restrict arg)
@@ -455,7 +459,7 @@ static long sys_brk_impl(uintptr_t req)
 {
 	runner_spin_lock(&g_mem_lock);
 	if (g_brk_cur == 0) {
-		size_t pages = __builtin_wasm_memory_size(0);
+		size_t pages = __rbc_memory_size();
 		g_brk_cur = (uintptr_t)(pages * 65536u);
 	}
 	if (req == 0 || req <= g_brk_cur) {
@@ -463,11 +467,11 @@ static long sys_brk_impl(uintptr_t req)
 		runner_spin_unlock(&g_mem_lock);
 		return cur;
 	}
-	uintptr_t mem_end = (uintptr_t)(__builtin_wasm_memory_size(0) * 65536u);
+	uintptr_t mem_end = (uintptr_t)(__rbc_memory_size() * 65536u);
 	if (req > mem_end) {
 		uintptr_t diff = req - mem_end;
 		size_t add_pages = (size_t)((diff + 65535u) / 65536u);
-		if (__builtin_wasm_memory_grow(0, add_pages) == (size_t)-1) {
+		if (__rbc_memory_grow(add_pages) == (size_t)-1) {
 			long cur = (long)g_brk_cur;
 			runner_spin_unlock(&g_mem_lock);
 			return cur;
@@ -489,7 +493,7 @@ static long sys_mmap2_impl(uintptr_t addr, size_t len, int prot, int flags, int 
 	}
 	runner_spin_lock(&g_mem_lock);
 	size_t pages = (len + 65535u) / 65536u;
-	size_t old_pages = __builtin_wasm_memory_grow(0, pages);
+	size_t old_pages = __rbc_memory_grow(pages);
 	if (old_pages == (size_t)-1) {
 		runner_spin_unlock(&g_mem_lock);
 		return -ENOMEM;
@@ -779,9 +783,9 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)stRaw) == 0) ? 0 : -ENOENT;
 		}
 
-		case SYS_statfs64:
-		case SYS_fstatfs64: {
-			struct statfs *sf = (struct statfs *)(uintptr_t)a3;
+		case SYS_statfs:
+		case SYS_fstatfs: {
+			struct statfs *sf = (struct statfs *)(uintptr_t)a2;
 			if (!sf) return -EINVAL;
 			memset(sf, 0, sizeof(*sf));
 			sf->f_bsize   = 4096;
@@ -798,12 +802,12 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
 		case SYS_fchmod:
 		case SYS_fchmodat:
-		case SYS_utimensat_time64:
+		case SYS_utimensat:
 			return 0;
 
-		case SYS_truncate64: {
+		case SYS_truncate: {
 			const char *rawPath = (const char *)(uintptr_t)a1;
-			int64_t len = (int64_t)((uint64_t)(uint32_t)a2 | ((uint64_t)(uint32_t)a3 << 32));
+			int64_t len = (int64_t)a2;
 			char resolved[1024];
 			size_t plen = resolve_vfs_path(AT_FDCWD, rawPath, resolved, sizeof(resolved));
 			if (plen == 0) return -ENOENT;
@@ -814,22 +818,20 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return ok ? 0 : -EIO;
 		}
 
-		case SYS__llseek: {
+		case SYS_lseek: {
 			int fd = (int)a1;
-			int64_t off = ((int64_t)(uint32_t)a2 << 32) | (int64_t)(uint32_t)a3;
-			int64_t *resPtr = (int64_t *)(uintptr_t)a4;
-			int whence = (int)a5;
+			int64_t off = (int64_t)a2;
+			int whence = (int)a3;
 			int64_t h = lookup_fd(fd);
 			if (h <= 0) return -EBADF;
 			int64_t pos = rbc_file_seek(h, off, (int64_t)whence);
 			if (pos < 0) return -EINVAL;
-			if (resPtr) *resPtr = pos;
-			return 0;
+			return (long)pos;
 		}
 
-		case SYS_ftruncate64: {
+		case SYS_ftruncate: {
 			int fd = (int)a1;
-			int64_t len = (int64_t)((uint64_t)(uint32_t)a2 | ((uint64_t)(uint32_t)a3 << 32));
+			int64_t len = (int64_t)a2;
 			int64_t h = lookup_fd(fd);
 			if (h <= 0) return -EBADF;
 			return rbc_file_truncate(h, len) ? 0 : -EIO;
@@ -927,7 +929,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return -ENOTTY;
 		}
 
-		case SYS_fcntl64: {
+		case SYS_fcntl: {
 			int fd = (int)a1;
 			int cmd = (int)a2;
 			if (cmd == F_GETFD || cmd == F_SETFD) return 0;
@@ -943,7 +945,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		case SYS_brk:
 			return sys_brk_impl((uintptr_t)a1);
 
-		case SYS_mmap2:
+		case SYS_mmap:
 			return sys_mmap2_impl((uintptr_t)a1, (size_t)a2, (int)a3, (int)a4, (int)a5, (unsigned long)a6);
 
 		case SYS_munmap:
@@ -951,7 +953,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		case SYS_mprotect:
 			return 0;
 
-		case SYS_clock_gettime64: {
+		case SYS_clock_gettime: {
 			int clkid = (int)a1;
 			struct { int64_t tv_sec; int64_t tv_nsec; } *ts64 = (void *)(uintptr_t)a2;
 			if (!ts64) return -EINVAL;
@@ -966,7 +968,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return 0;
 		}
 
-		case SYS_clock_nanosleep_time64: {
+		case SYS_clock_nanosleep: {
 			const struct { int64_t tv_sec; int64_t tv_nsec; } *req = (const void *)(uintptr_t)a3;
 			if (req) {
 				int64_t ms = req->tv_sec * 1000LL + (req->tv_nsec + 999999LL) / 1000000LL;
@@ -1026,8 +1028,8 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return 0;
 		}
 
-		case SYS_futex_time64: {
-			uint32_t addr = (uint32_t)(uintptr_t)a1;
+		case SYS_futex: {
+			uintptr_t addr = (uintptr_t)a1;
 			int cmd = (int)a2 & 127;
 			uint32_t val = (uint32_t)a3;
 			if (cmd == FUTEX_WAIT || cmd == 9 /* FUTEX_WAIT_BITSET */) {

@@ -11,6 +11,13 @@ static inline int a_cas(volatile int *p, int t, int s)
 	return t;
 }
 
+#define a_cas_p a_cas_p
+static inline void *a_cas_p(volatile void *p, void *t, void *s)
+{
+	__atomic_compare_exchange_n((void *volatile *)p, &t, s, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return t;
+}
+
 #define a_swap a_swap
 static inline int a_swap(volatile int *p, int v)
 {
