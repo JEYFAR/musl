@@ -63,6 +63,9 @@ extern int64_t rbc_sys_sleep_ms(int64_t ms);
 __attribute__((import_module("System"), import_name("cpuCount")))
 extern int64_t rbc_sys_cpu_count(void);
 
+__attribute__((import_module("System"), import_name("exit")))
+extern int64_t rbc_sys_exit(int64_t code);
+
 __attribute__((import_module("Thread"), import_name("currentId")))
 extern int64_t rbc_thread_current_id(void);
 
@@ -1053,7 +1056,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
 		case SYS_exit:
 		case SYS_exit_group:
-			__builtin_trap();
+			rbc_sys_exit((int64_t)a1);
 			return 0;
 
 		default:
