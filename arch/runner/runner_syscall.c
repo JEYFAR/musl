@@ -66,7 +66,13 @@ __attribute__((import_module("Thread"), import_name("yield")))
 extern int64_t rbc_thread_yield(void);
 
 __attribute__((import_module("Thread"), import_name("spawnLinear")))
-extern int64_t rbc_thread_spawn_linear(int64_t tableSlot, int64_t arg, int64_t stackTop, int64_t tlsPtr);
+extern int64_t rbc_thread_spawn_linear(int64_t tableSlot, int64_t arg, int64_t stackTop, int64_t tlsPtr, int64_t tlsDataBase);
+
+__attribute__((import_module("Thread"), import_name("tlsDataSize")))
+extern int64_t rbc_thread_tls_data_size(void);
+
+__attribute__((import_module("Thread"), import_name("initTlsData")))
+extern int64_t rbc_thread_init_tls_data(int64_t dstPtr);
 
 __attribute__((import_module("Thread"), import_name("joinLinear")))
 extern int64_t rbc_thread_join_linear(int64_t handle);
@@ -235,10 +241,12 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	if (attr && attr->_a_stacksize > stack_sz) {
 		stack_sz = (attr->_a_stacksize + 15u) & ~(size_t)15u;
 	}
-	size_t meta_sz = (sizeof(struct runner_thread_meta) + 15u) & ~(size_t)15u;
-	size_t td_sz   = (sizeof(struct __pthread) + 15u) & ~(size_t)15u;
-	size_t tsd_sz  = sizeof(void *) * PTHREAD_KEYS_MAX;
-	size_t total   = stack_sz + meta_sz + td_sz + tsd_sz + 32u;
+	size_t meta_sz     = (sizeof(struct runner_thread_meta) + 15u) & ~(size_t)15u;
+	size_t td_sz       = (sizeof(struct __pthread) + 15u) & ~(size_t)15u;
+	size_t tsd_sz      = (sizeof(void *) * PTHREAD_KEYS_MAX + 15u) & ~(size_t)15u;
+	int64_t raw_tls_sz = rbc_thread_tls_data_size();
+	size_t tls_data_sz = (raw_tls_sz > 0) ? (((size_t)raw_tls_sz + 15u) & ~(size_t)15u) : 0u;
+	size_t total       = stack_sz + meta_sz + td_sz + tsd_sz + tls_data_sz + 32u;
 
 	unsigned char *raw = (unsigned char *)calloc(1u, total);
 	if (!raw) {
@@ -251,6 +259,11 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	struct runner_thread_meta *meta = (struct runner_thread_meta *)stack_top;
 	struct __pthread *td            = (struct __pthread *)(stack_top + meta_sz);
 	void **tsd                      = (void **)(stack_top + meta_sz + td_sz);
+	uintptr_t tls_data_base         = (tls_data_sz > 0u) ? (stack_top + meta_sz + td_sz + tsd_sz) : 0u;
+
+	if (tls_data_base != 0u) {
+		rbc_thread_init_tls_data((int64_t)tls_data_base);
+	}
 
 	td->self         = td;
 	td->prev         = td;
@@ -273,9 +286,9 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	uint32_t tramp = g_runner_thread_trampoline_slot;
 	int64_t vm_h = 0;
 	if (tramp != 0) {
-		vm_h = rbc_thread_spawn_linear((int64_t)tramp, (int64_t)(uintptr_t)meta, (int64_t)stack_top, (int64_t)tp);
+		vm_h = rbc_thread_spawn_linear((int64_t)tramp, (int64_t)(uintptr_t)meta, (int64_t)stack_top, (int64_t)tp, (int64_t)tls_data_base);
 	} else {
-		vm_h = rbc_thread_spawn_linear((int64_t)meta->fn_slot, (int64_t)meta->arg, (int64_t)stack_top, (int64_t)tp);
+		vm_h = rbc_thread_spawn_linear((int64_t)meta->fn_slot, (int64_t)meta->arg, (int64_t)stack_top, (int64_t)tp, (int64_t)tls_data_base);
 	}
 	if (vm_h <= 0) {
 		free(raw);

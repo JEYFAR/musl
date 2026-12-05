@@ -39,6 +39,44 @@ extern int  __runner_futex_wake(volatile int *addr, int count);
 #define RUNNER_CRT_MAX_ARGLEN 512
 #define RUNNER_CRT_MAX_ATEXIT 64
 #define RUNNER_PTHREAD_KEYS_MAX 128
+#define RUNNER_TLS_DTOR_SLOT    (RUNNER_PTHREAD_KEYS_MAX - 1u)
+
+typedef struct runner_tls_dtor_node {
+	void (*dtor)(void *);
+	void *obj;
+	struct runner_tls_dtor_node *next;
+} runner_tls_dtor_node_t;
+
+__attribute__((visibility("default")))
+int __cxa_thread_atexit(void (*dtor)(void *), void *obj, void *dso)
+{
+	(void)dso;
+	if (!dtor) return 0;
+	void **tsd = __runner_get_tsd();
+	if (!tsd) return -1;
+	runner_tls_dtor_node_t *node = (runner_tls_dtor_node_t *)malloc(sizeof(runner_tls_dtor_node_t));
+	if (!node) return -1;
+	node->dtor = dtor;
+	node->obj  = obj;
+	node->next = (runner_tls_dtor_node_t *)tsd[RUNNER_TLS_DTOR_SLOT];
+	tsd[RUNNER_TLS_DTOR_SLOT] = (void *)node;
+	return 0;
+}
+
+static void __runner_run_tls_dtors(void)
+{
+	void **tsd = __runner_get_tsd();
+	if (!tsd) return;
+	for (;;) {
+		runner_tls_dtor_node_t *head = (runner_tls_dtor_node_t *)tsd[RUNNER_TLS_DTOR_SLOT];
+		if (!head) break;
+		tsd[RUNNER_TLS_DTOR_SLOT] = (void *)head->next;
+		void (*fn)(void *) = head->dtor;
+		void *obj = head->obj;
+		free(head);
+		if (fn) fn(obj);
+	}
+}
 
 static char  g_crt_arg_storage[RUNNER_CRT_MAX_ARGS][RUNNER_CRT_MAX_ARGLEN];
 static char *g_crt_argv[RUNNER_CRT_MAX_ARGS + 2];
@@ -96,7 +134,7 @@ int pthread_key_create(unsigned *key, void (*dtor)(void *))
 {
 	if (!key) return 22;
 	crt_spin_lock(&g_tsd_lock);
-	for (unsigned i = 0; i < RUNNER_PTHREAD_KEYS_MAX; ++i) {
+	for (unsigned i = 0; i < RUNNER_TLS_DTOR_SLOT; ++i) {
 		if (!g_tsd_used[i]) {
 			g_tsd_used[i]  = 1;
 			g_tsd_dtors[i] = dtor;
@@ -169,6 +207,7 @@ static void *__runner_thread_trampoline(void *p)
 	void *(*fn)(void *) = s->fn;
 	void *arg = s->arg;
 	void *ret = fn(arg);
+	__runner_run_tls_dtors();
 	__runner_run_tsd_dtors();
 	return ret;
 }
@@ -237,6 +276,8 @@ int _start(void)
 	} else if (__main_void) {
 		rc = __main_void();
 	}
+
+	__runner_run_tls_dtors();
 
 	while (g_crt_atexit_count > 0) {
 		runner_atexit_entry_t e = g_crt_atexit[--g_crt_atexit_count];
