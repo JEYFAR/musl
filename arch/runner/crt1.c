@@ -30,10 +30,15 @@ extern int  __main_void(void) __attribute__((weak));
 extern void __runner_fini(void);
 extern void *malloc(size_t size);
 extern void free(void *ptr);
+extern void **__runner_get_tsd(void);
+extern void __runner_register_thread_entry(uint32_t table_slot);
+extern int  __runner_futex_wait(volatile int *addr, int expected);
+extern int  __runner_futex_wake(volatile int *addr, int count);
 
 #define RUNNER_CRT_MAX_ARGS   64
 #define RUNNER_CRT_MAX_ARGLEN 512
 #define RUNNER_CRT_MAX_ATEXIT 64
+#define RUNNER_PTHREAD_KEYS_MAX 128
 
 static char  g_crt_arg_storage[RUNNER_CRT_MAX_ARGS][RUNNER_CRT_MAX_ARGLEN];
 static char *g_crt_argv[RUNNER_CRT_MAX_ARGS + 2];
@@ -47,17 +52,141 @@ typedef struct {
 
 static runner_atexit_entry_t g_crt_atexit[RUNNER_CRT_MAX_ATEXIT];
 static int g_crt_atexit_count = 0;
+static volatile int g_crt_atexit_lock = 0;
+
+static void crt_spin_lock(volatile int *lk)
+{
+	while (__atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+static void crt_spin_unlock(volatile int *lk)
+{
+	__atomic_store_n(lk, 0, __ATOMIC_RELEASE);
+}
 
 void *__dso_handle = (void *)0;
+
+/* ============================================================================
+ * Per-module pthread_once, pthread_key_* (TSD) y trampoline de hilo en .ran
+ * (Viven en crt1.o para invocar punteros a funcion sobre la tabla del .ran!)
+ * ============================================================================ */
+static void (*g_tsd_dtors[RUNNER_PTHREAD_KEYS_MAX])(void *);
+static unsigned char g_tsd_used[RUNNER_PTHREAD_KEYS_MAX];
+static volatile int g_tsd_lock = 0;
+
+__attribute__((visibility("default")))
+int pthread_once(int *control, void (*init)(void))
+{
+	if (!control || !init) return 22; /* EINVAL */
+	if (__atomic_load_n(control, __ATOMIC_ACQUIRE) == 2) return 0;
+	for (;;) {
+		int state = 0;
+		if (__atomic_compare_exchange_n(control, &state, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			init();
+			__atomic_store_n(control, 2, __ATOMIC_RELEASE);
+			__runner_futex_wake(control, 0x7fffffff);
+			return 0;
+		}
+		if (state == 2) return 0;
+		__runner_futex_wait(control, 1);
+	}
+}
+
+__attribute__((visibility("default")))
+int pthread_key_create(unsigned *key, void (*dtor)(void *))
+{
+	if (!key) return 22;
+	crt_spin_lock(&g_tsd_lock);
+	for (unsigned i = 0; i < RUNNER_PTHREAD_KEYS_MAX; ++i) {
+		if (!g_tsd_used[i]) {
+			g_tsd_used[i]  = 1;
+			g_tsd_dtors[i] = dtor;
+			*key = i;
+			crt_spin_unlock(&g_tsd_lock);
+			return 0;
+		}
+	}
+	crt_spin_unlock(&g_tsd_lock);
+	return 11; /* EAGAIN */
+}
+
+__attribute__((visibility("default")))
+int pthread_key_delete(unsigned key)
+{
+	if (key >= RUNNER_PTHREAD_KEYS_MAX) return 22;
+	crt_spin_lock(&g_tsd_lock);
+	g_tsd_used[key]  = 0;
+	g_tsd_dtors[key] = (void (*)(void *))0;
+	crt_spin_unlock(&g_tsd_lock);
+	return 0;
+}
+
+__attribute__((visibility("default")))
+void *pthread_getspecific(unsigned key)
+{
+	if (key >= RUNNER_PTHREAD_KEYS_MAX) return (void *)0;
+	void **tsd = __runner_get_tsd();
+	return tsd ? tsd[key] : (void *)0;
+}
+
+__attribute__((visibility("default")))
+int pthread_setspecific(unsigned key, const void *val)
+{
+	if (key >= RUNNER_PTHREAD_KEYS_MAX) return 22;
+	void **tsd = __runner_get_tsd();
+	if (!tsd) return 12; /* ENOMEM */
+	tsd[key] = (void *)val;
+	return 0;
+}
+
+static void __runner_run_tsd_dtors(void)
+{
+	void **tsd = __runner_get_tsd();
+	if (!tsd) return;
+	for (int iter = 0; iter < 4; ++iter) {
+		int any = 0;
+		for (unsigned i = 0; i < RUNNER_PTHREAD_KEYS_MAX; ++i) {
+			void *v = tsd[i];
+			if (!v) continue;
+			void (*dtor)(void *) = g_tsd_dtors[i];
+			if (dtor) {
+				tsd[i] = (void *)0;
+				dtor(v);
+				any = 1;
+			}
+		}
+		if (!any) break;
+	}
+}
+
+typedef struct {
+	void *(*fn)(void *);
+	void  *arg;
+} runner_thread_start_t;
+
+static void *__runner_thread_trampoline(void *p)
+{
+	runner_thread_start_t *s = (runner_thread_start_t *)p;
+	void *(*fn)(void *) = s->fn;
+	void *arg = s->arg;
+	void *ret = fn(arg);
+	__runner_run_tsd_dtors();
+	return ret;
+}
 
 __attribute__((visibility("default")))
 int atexit(void (*fn)(void))
 {
-	if (!fn || g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) return -1;
+	if (!fn) return -1;
+	crt_spin_lock(&g_crt_atexit_lock);
+	if (g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) {
+		crt_spin_unlock(&g_crt_atexit_lock);
+		return -1;
+	}
 	g_crt_atexit[g_crt_atexit_count].fn_cxa    = (void (*)(void *))0;
 	g_crt_atexit[g_crt_atexit_count].fn_atexit = fn;
 	g_crt_atexit[g_crt_atexit_count].arg       = (void *)0;
 	g_crt_atexit_count++;
+	crt_spin_unlock(&g_crt_atexit_lock);
 	return 0;
 }
 
@@ -65,17 +194,24 @@ __attribute__((visibility("default")))
 int __cxa_atexit(void (*fn)(void *), void *arg, void *dso)
 {
 	(void)dso;
-	if (!fn || g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) return -1;
+	if (!fn) return -1;
+	crt_spin_lock(&g_crt_atexit_lock);
+	if (g_crt_atexit_count >= RUNNER_CRT_MAX_ATEXIT) {
+		crt_spin_unlock(&g_crt_atexit_lock);
+		return -1;
+	}
 	g_crt_atexit[g_crt_atexit_count].fn_cxa    = fn;
 	g_crt_atexit[g_crt_atexit_count].fn_atexit = (void (*)(void))0;
 	g_crt_atexit[g_crt_atexit_count].arg       = arg;
 	g_crt_atexit_count++;
+	crt_spin_unlock(&g_crt_atexit_lock);
 	return 0;
 }
 
 __attribute__((visibility("default")))
 int _start(void)
 {
+	__runner_register_thread_entry((uint32_t)(uintptr_t)&__runner_thread_trampoline);
 	__wasm_call_ctors();
 
 	int rc = 0;

@@ -19,6 +19,8 @@
 #include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/statfs.h>
+#include <dirent.h>
 #include <time.h>
 #include "syscall.h"
 #include "libc.h"
@@ -53,6 +55,36 @@ extern int64_t rbc_sys_unix_time_sec(void);
 
 __attribute__((import_module("System"), import_name("sleepMs")))
 extern int64_t rbc_sys_sleep_ms(int64_t ms);
+
+__attribute__((import_module("System"), import_name("cpuCount")))
+extern int64_t rbc_sys_cpu_count(void);
+
+__attribute__((import_module("Thread"), import_name("currentId")))
+extern int64_t rbc_thread_current_id(void);
+
+__attribute__((import_module("Thread"), import_name("yield")))
+extern int64_t rbc_thread_yield(void);
+
+__attribute__((import_module("Thread"), import_name("spawnLinear")))
+extern int64_t rbc_thread_spawn_linear(int64_t tableSlot, int64_t arg, int64_t stackTop, int64_t tlsPtr);
+
+__attribute__((import_module("Thread"), import_name("joinLinear")))
+extern int64_t rbc_thread_join_linear(int64_t handle);
+
+__attribute__((import_module("Thread"), import_name("getTlsPtr")))
+extern int64_t rbc_thread_get_tls_ptr(void);
+
+__attribute__((import_module("Thread"), import_name("setTlsPtr")))
+extern int64_t rbc_thread_set_tls_ptr(int64_t tlsPtr);
+
+__attribute__((import_module("Thread"), import_name("futexWait")))
+extern int64_t rbc_thread_futex_wait(int64_t addr, int64_t expected, int64_t timeoutNs);
+
+__attribute__((import_module("Thread"), import_name("futexWake")))
+extern int64_t rbc_thread_futex_wake(int64_t addr, int64_t count);
+
+__attribute__((import_module("Crypto"), import_name("randomInt64")))
+extern int64_t rbc_crypto_random_i64(void);
 
 __attribute__((import_module("File"), import_name("openMem")))
 extern int64_t rbc_file_open_mem(int64_t pathPtr, int64_t pathLen, int64_t mode);
@@ -90,20 +122,56 @@ extern int64_t rbc_file_mkdir_mem(int64_t pathPtr, int64_t pathLen);
 __attribute__((import_module("File"), import_name("renameMem")))
 extern int64_t rbc_file_rename_mem(int64_t oldPtr, int64_t oldLen, int64_t newPtr, int64_t newLen);
 
+__attribute__((import_module("Dir"), import_name("openMem")))
+extern int64_t rbc_dir_open_mem(int64_t pathPtr, int64_t pathLen);
+
+__attribute__((import_module("Dir"), import_name("count")))
+extern int64_t rbc_dir_count(int64_t handle);
+
+__attribute__((import_module("Dir"), import_name("entryNameMem")))
+extern int64_t rbc_dir_entry_name_mem(int64_t handle, int64_t index, int64_t dstPtr, int64_t maxLen);
+
+__attribute__((import_module("Dir"), import_name("entryType")))
+extern int64_t rbc_dir_entry_type(int64_t handle, int64_t index);
+
+__attribute__((import_module("Dir"), import_name("close")))
+extern int64_t rbc_dir_close(int64_t handle);
+
 /* ============================================================================
- * Estado de Hilo Principal (TP / errno / locale) y Accesores stdio
+ * Estado de Hilo Principal (TP / errno / locale / TSD) y Pthreads sobre Runner
  * ============================================================================ */
 static struct __pthread g_main_thread;
-static int g_runner_libc_initialized = 0;
+static void *g_main_tsd[PTHREAD_KEYS_MAX];
+unsigned __default_stacksize = 131072u;
+unsigned __default_guardsize = 4096u;
+static volatile int g_runner_libc_initialized = 0;
+static volatile int g_next_tid = 2;
+static volatile uint32_t g_runner_thread_trampoline_slot = 0;
+static volatile int g_mem_lock = 0;
+static volatile int g_fd_lock = 0;
+
+static void runner_spin_lock(volatile int *lk)
+{
+	while (a_cas(lk, 0, 1) != 0) {}
+}
+
+static void runner_spin_unlock(volatile int *lk)
+{
+	a_store(lk, 0);
+}
 
 static void ensure_libc_init(void)
 {
 	if (g_runner_libc_initialized) return;
 	g_runner_libc_initialized = 1;
 	libc.page_size = 65536;
+	libc.can_do_threads = 1;
 	g_main_thread.self = &g_main_thread;
+	g_main_thread.prev = &g_main_thread;
+	g_main_thread.next = &g_main_thread;
 	g_main_thread.tid = 1;
 	g_main_thread.locale = &libc.global_locale;
+	g_main_thread.tsd = g_main_tsd;
 }
 
 __attribute__((constructor))
@@ -115,8 +183,138 @@ void __runner_libc_init(void)
 uintptr_t __runner_get_tp(void)
 {
 	ensure_libc_init();
+	uint32_t tls = (uint32_t)rbc_thread_get_tls_ptr();
+	if (tls != 0) return (uintptr_t)tls;
 	return (uintptr_t)((char *)&g_main_thread + sizeof(struct __pthread));
 }
+
+__attribute__((visibility("default")))
+void **__runner_get_tsd(void)
+{
+	ensure_libc_init();
+	struct __pthread *self = __pthread_self();
+	return self ? self->tsd : g_main_tsd;
+}
+
+__attribute__((visibility("default")))
+void __runner_register_thread_entry(uint32_t table_slot)
+{
+	g_runner_thread_trampoline_slot = table_slot;
+}
+
+__attribute__((visibility("default")))
+int __runner_futex_wait(volatile int *addr, int expected)
+{
+	return (int)rbc_thread_futex_wait((int64_t)(uintptr_t)addr, (int64_t)(uint32_t)expected, -1LL);
+}
+
+__attribute__((visibility("default")))
+int __runner_futex_wake(volatile int *addr, int count)
+{
+	return (int)rbc_thread_futex_wake((int64_t)(uintptr_t)addr, (int64_t)count);
+}
+
+struct runner_thread_meta {
+	uint32_t  fn_slot;
+	uintptr_t arg;
+	int64_t   vm_handle;
+	int       pad;
+};
+
+int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attr, void *(*entry)(void *), void *restrict arg)
+{
+	if (!res || !entry) return EINVAL;
+	ensure_libc_init();
+
+	/* Activar candados de musl (malloc, stdio, locale) antes de lanzar el 1er worker */
+	libc.threaded = 1;
+	libc.need_locks = 1;
+	a_inc(&libc.threads_minus_1);
+
+	size_t stack_sz = 131072u; /* 128 KB por hilo */
+	if (attr && attr->_a_stacksize > stack_sz) {
+		stack_sz = (attr->_a_stacksize + 15u) & ~(size_t)15u;
+	}
+	size_t meta_sz = (sizeof(struct runner_thread_meta) + 15u) & ~(size_t)15u;
+	size_t td_sz   = (sizeof(struct __pthread) + 15u) & ~(size_t)15u;
+	size_t tsd_sz  = sizeof(void *) * PTHREAD_KEYS_MAX;
+	size_t total   = stack_sz + meta_sz + td_sz + tsd_sz + 32u;
+
+	unsigned char *raw = (unsigned char *)calloc(1u, total);
+	if (!raw) {
+		a_dec(&libc.threads_minus_1);
+		return EAGAIN;
+	}
+
+	uintptr_t aligned_base = ((uintptr_t)raw + 15u) & ~(uintptr_t)15u;
+	uintptr_t stack_top    = aligned_base + stack_sz;
+	struct runner_thread_meta *meta = (struct runner_thread_meta *)stack_top;
+	struct __pthread *td            = (struct __pthread *)(stack_top + meta_sz);
+	void **tsd                      = (void **)(stack_top + meta_sz + td_sz);
+
+	td->self         = td;
+	td->prev         = td;
+	td->next         = td;
+	td->tid          = a_fetch_add(&g_next_tid, 1);
+	td->locale       = &libc.global_locale;
+	td->tsd          = tsd;
+	td->map_base     = raw;
+	td->map_size     = total;
+	td->stack        = (void *)stack_top;
+	td->stack_size   = stack_sz;
+	td->detach_state = (attr && attr->_a_detach) ? DT_DETACHED : DT_JOINABLE;
+	td->cancelbuf    = (struct __ptcb *)meta;
+
+	meta->fn_slot   = (uint32_t)(uintptr_t)entry;
+	meta->arg       = (uintptr_t)arg;
+	meta->vm_handle = 0;
+
+	uintptr_t tp = (uintptr_t)((char *)td + sizeof(struct __pthread));
+	uint32_t tramp = g_runner_thread_trampoline_slot;
+	int64_t vm_h = 0;
+	if (tramp != 0) {
+		vm_h = rbc_thread_spawn_linear((int64_t)tramp, (int64_t)(uintptr_t)meta, (int64_t)stack_top, (int64_t)tp);
+	} else {
+		vm_h = rbc_thread_spawn_linear((int64_t)meta->fn_slot, (int64_t)meta->arg, (int64_t)stack_top, (int64_t)tp);
+	}
+	if (vm_h <= 0) {
+		free(raw);
+		a_dec(&libc.threads_minus_1);
+		return EAGAIN;
+	}
+	meta->vm_handle = vm_h;
+	*res = td;
+	return 0;
+}
+weak_alias(__pthread_create, pthread_create);
+
+int __pthread_join(pthread_t t, void **res)
+{
+	if (!t || t == &g_main_thread) return EINVAL;
+	struct runner_thread_meta *meta = (struct runner_thread_meta *)t->cancelbuf;
+	if (!meta || meta->vm_handle <= 0) return EINVAL;
+	int64_t retVal = rbc_thread_join_linear(meta->vm_handle);
+	if (res) *res = (void *)(uintptr_t)retVal;
+	a_dec(&libc.threads_minus_1);
+	free(t->map_base);
+	return 0;
+}
+weak_alias(__pthread_join, pthread_join);
+
+int __pthread_detach(pthread_t t)
+{
+	if (!t) return EINVAL;
+	t->detach_state = DT_DETACHED;
+	return 0;
+}
+weak_alias(__pthread_detach, pthread_detach);
+
+_Noreturn void __pthread_exit(void *result)
+{
+	(void)result;
+	__builtin_trap();
+}
+weak_alias(__pthread_exit, pthread_exit);
 
 __attribute__((visibility("default")))
 FILE *__runner_stdin(void)
@@ -150,23 +348,46 @@ int __fe_getround(void) { return 0; }
 int __fe_raise_inexact(void) { return 0; }
 void _fini(void) {}
 
+__attribute__((visibility("default")))
+int faccessat(int fd, const char *filename, int amode, int flag)
+{
+	(void)amode;
+	(void)flag;
+	return (int)__syscall_ret(__runner_syscall(SYS_faccessat, fd, (long)(uintptr_t)filename, amode, flag, 0, 0));
+}
+
 /* ============================================================================
- * Tabla de Descriptores POSIX (fd 3..66 -> Runner VFS File Handles)
+ * Tabla de Descriptores POSIX (fd 3..66 -> Runner VFS File & Dir Handles)
  * ============================================================================ */
 #define RUNNER_MAX_FDS 64
 #define RUNNER_FD_BASE 3
 static int64_t g_fd_handles[RUNNER_MAX_FDS];
 static int     g_fd_flags[RUNNER_MAX_FDS];
+static int     g_fd_is_dir[RUNNER_MAX_FDS];
+static int64_t g_fd_dir_pos[RUNNER_MAX_FDS];
+static char    g_fd_paths[RUNNER_MAX_FDS][512];
+static char    g_cwd[1024] = "/tmp";
 
-static int alloc_fd(int64_t handle, int flags)
+static int alloc_fd_ex(int64_t handle, int flags, int is_dir, const char *path)
 {
+	runner_spin_lock(&g_fd_lock);
 	for (int i = 0; i < RUNNER_MAX_FDS; ++i) {
 		if (g_fd_handles[i] == 0) {
 			g_fd_handles[i] = handle;
 			g_fd_flags[i]   = flags;
+			g_fd_is_dir[i]  = is_dir;
+			g_fd_dir_pos[i] = 0;
+			g_fd_paths[i][0] = '\0';
+			if (path) {
+				size_t n = 0;
+				while (path[n] && n < 511) { g_fd_paths[i][n] = path[n]; ++n; }
+				g_fd_paths[i][n] = '\0';
+			}
+			runner_spin_unlock(&g_fd_lock);
 			return RUNNER_FD_BASE + i;
 		}
 	}
+	runner_spin_unlock(&g_fd_lock);
 	return -EMFILE;
 }
 
@@ -184,6 +405,34 @@ static size_t cstr_len(const char *s)
 	return n;
 }
 
+static size_t resolve_vfs_path(int dirfd, const char *path, char *out, size_t outCap)
+{
+	if (!path || !out || outCap < 2) return 0;
+	if (path[0] == '/') {
+		size_t n = cstr_len(path);
+		if (n >= outCap) n = outCap - 1;
+		memcpy(out, path, n);
+		out[n] = '\0';
+		return n;
+	}
+	const char *base = g_cwd;
+	if (dirfd != AT_FDCWD && dirfd >= RUNNER_FD_BASE && dirfd < RUNNER_FD_BASE + RUNNER_MAX_FDS) {
+		if (g_fd_paths[dirfd - RUNNER_FD_BASE][0] != '\0') {
+			base = g_fd_paths[dirfd - RUNNER_FD_BASE];
+		}
+	}
+	size_t bl = cstr_len(base);
+	size_t pl = cstr_len(path);
+	if (bl + pl + 2 >= outCap) return 0;
+	memcpy(out, base, bl);
+	size_t pos = bl;
+	if (pos == 0 || out[pos - 1] != '/') out[pos++] = '/';
+	memcpy(out + pos, path, pl);
+	pos += pl;
+	out[pos] = '\0';
+	return pos;
+}
+
 /* ============================================================================
  * Heap lineal compartido: brk() y mmap(MAP_ANONYMOUS) sobre MemGrow (64 KB)
  * ============================================================================ */
@@ -191,23 +440,30 @@ static uintptr_t g_brk_cur = 0;
 
 static long sys_brk_impl(uintptr_t req)
 {
+	runner_spin_lock(&g_mem_lock);
 	if (g_brk_cur == 0) {
 		size_t pages = __builtin_wasm_memory_size(0);
 		g_brk_cur = (uintptr_t)(pages * 65536u);
 	}
 	if (req == 0 || req <= g_brk_cur) {
-		return (long)g_brk_cur;
+		long cur = (long)g_brk_cur;
+		runner_spin_unlock(&g_mem_lock);
+		return cur;
 	}
 	uintptr_t mem_end = (uintptr_t)(__builtin_wasm_memory_size(0) * 65536u);
 	if (req > mem_end) {
 		uintptr_t diff = req - mem_end;
 		size_t add_pages = (size_t)((diff + 65535u) / 65536u);
 		if (__builtin_wasm_memory_grow(0, add_pages) == (size_t)-1) {
-			return (long)g_brk_cur;
+			long cur = (long)g_brk_cur;
+			runner_spin_unlock(&g_mem_lock);
+			return cur;
 		}
 	}
 	g_brk_cur = req;
-	return (long)g_brk_cur;
+	long ret = (long)g_brk_cur;
+	runner_spin_unlock(&g_mem_lock);
+	return ret;
 }
 
 static long sys_mmap2_impl(uintptr_t addr, size_t len, int prot, int flags, int fd, unsigned long pgoff)
@@ -218,9 +474,11 @@ static long sys_mmap2_impl(uintptr_t addr, size_t len, int prot, int flags, int 
 	if ((flags & MAP_ANONYMOUS) == 0 || fd != -1 || len == 0) {
 		return -ENOSYS;
 	}
+	runner_spin_lock(&g_mem_lock);
 	size_t pages = (len + 65535u) / 65536u;
 	size_t old_pages = __builtin_wasm_memory_grow(0, pages);
 	if (old_pages == (size_t)-1) {
+		runner_spin_unlock(&g_mem_lock);
 		return -ENOMEM;
 	}
 	uintptr_t base = (uintptr_t)(old_pages * 65536u);
@@ -229,6 +487,7 @@ static long sys_mmap2_impl(uintptr_t addr, size_t len, int prot, int flags, int 
 		/* Mantener brk por encima para evitar solapamiento con mmap */
 		g_brk_cur = new_end;
 	}
+	runner_spin_unlock(&g_mem_lock);
 	return (long)base;
 }
 
@@ -373,15 +632,42 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		}
 
 		case SYS_openat: {
-			(void)a1; /* dirfd (AT_FDCWD) */
-			const char *path = (const char *)(uintptr_t)a2;
+			int dirfd = (int)a1;
+			const char *rawPath = (const char *)(uintptr_t)a2;
 			int flags = (int)a3;
-			size_t plen = cstr_len(path);
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(dirfd, rawPath, resolved, sizeof(resolved));
 			if (plen == 0) return -EINVAL;
+
+			int wantDir = (flags & O_DIRECTORY) != 0;
+			if (!wantDir && ((flags & O_ACCMODE) == O_RDONLY) && ((flags & O_CREAT) == 0)) {
+				uint8_t stRaw[40];
+				if (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)stRaw) == 0) {
+					uint32_t ftype = 0;
+					memcpy(&ftype, stRaw + 32, 4);
+					if (ftype == 2u) wantDir = 1;
+				}
+			}
+
+			if (wantDir) {
+				uint8_t stRaw[40];
+				if (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)stRaw) < 0) {
+					return -ENOENT;
+				}
+				uint32_t ftype = 0;
+				memcpy(&ftype, stRaw + 32, 4);
+				if (ftype != 2u) return -ENOTDIR;
+				int64_t dh = rbc_dir_open_mem((int64_t)(uintptr_t)resolved, (int64_t)plen);
+				if (dh <= 0) return -EACCES;
+				int fd = alloc_fd_ex(dh, flags, 1, resolved);
+				if (fd < 0) { rbc_dir_close(dh); return fd; }
+				return fd;
+			}
+
 			int64_t rmode = posix_flags_to_runner_mode(flags);
-			int64_t h = rbc_file_open_mem((int64_t)(uintptr_t)path, (int64_t)plen, rmode);
+			int64_t h = rbc_file_open_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, rmode);
 			if (h <= 0) return -ENOENT;
-			int fd = alloc_fd(h, flags);
+			int fd = alloc_fd_ex(h, flags, 0, resolved);
 			if (fd < 0) {
 				rbc_file_close(h);
 				return fd;
@@ -394,10 +680,125 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			if (fd >= 0 && fd < RUNNER_FD_BASE) return 0;
 			int64_t h = lookup_fd(fd);
 			if (h <= 0) return -EBADF;
-			g_fd_handles[fd - RUNNER_FD_BASE] = 0;
-			g_fd_flags[fd - RUNNER_FD_BASE]   = 0;
-			rbc_file_close(h);
+			int slot = fd - RUNNER_FD_BASE;
+			int isDir = g_fd_is_dir[slot];
+			g_fd_handles[slot] = 0;
+			g_fd_flags[slot]   = 0;
+			g_fd_is_dir[slot]  = 0;
+			g_fd_dir_pos[slot] = 0;
+			g_fd_paths[slot][0] = '\0';
+			if (isDir) rbc_dir_close(h);
+			else       rbc_file_close(h);
 			return 0;
+		}
+
+		case SYS_getdents64: {
+			int fd = (int)a1;
+			uint8_t *buf = (uint8_t *)(uintptr_t)a2;
+			size_t cap = (size_t)a3;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			int slot = fd - RUNNER_FD_BASE;
+			if (!g_fd_is_dir[slot]) return -ENOTDIR;
+
+			int64_t total = rbc_dir_count(h);
+			size_t written = 0;
+			while (g_fd_dir_pos[slot] < total) {
+				int64_t idx = g_fd_dir_pos[slot];
+				char nameBuf[256];
+				int64_t nlen = rbc_dir_entry_name_mem(h, idx, (int64_t)(uintptr_t)nameBuf, sizeof(nameBuf));
+				if (nlen <= 0) { g_fd_dir_pos[slot]++; continue; }
+				size_t reclen = (19u + (size_t)nlen + 1u + 7u) & ~7u;
+				if (written + reclen > cap) {
+					if (written == 0) return -EINVAL;
+					break;
+				}
+				uint64_t ino = (uint64_t)(idx + 2);
+				int64_t  off = idx + 1;
+				uint16_t rl  = (uint16_t)reclen;
+				int64_t  et  = rbc_dir_entry_type(h, idx);
+				uint8_t  dt  = (et == 2) ? DT_DIR : DT_REG;
+				memset(buf + written, 0, reclen);
+				memcpy(buf + written + 0,  &ino, 8);
+				memcpy(buf + written + 8,  &off, 8);
+				memcpy(buf + written + 16, &rl,  2);
+				buf[written + 18] = dt;
+				memcpy(buf + written + 19, nameBuf, (size_t)nlen);
+				buf[written + 19 + (size_t)nlen] = '\0';
+				written += reclen;
+				g_fd_dir_pos[slot]++;
+			}
+			return (long)written;
+		}
+
+		case SYS_getcwd: {
+			char *buf = (char *)(uintptr_t)a1;
+			size_t cap = (size_t)a2;
+			size_t len = cstr_len(g_cwd);
+			if (!buf || cap < len + 1) return -ERANGE;
+			memcpy(buf, g_cwd, len + 1);
+			return (long)(len + 1);
+		}
+
+		case SYS_chdir: {
+			const char *rawPath = (const char *)(uintptr_t)a1;
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(AT_FDCWD, rawPath, resolved, sizeof(resolved));
+			if (plen == 0) return -ENOENT;
+			uint8_t stRaw[40];
+			if (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)stRaw) < 0) {
+				return -ENOENT;
+			}
+			uint32_t ftype = 0;
+			memcpy(&ftype, stRaw + 32, 4);
+			if (ftype != 2u) return -ENOTDIR;
+			memcpy(g_cwd, resolved, plen + 1);
+			return 0;
+		}
+
+		case SYS_faccessat: {
+			int dirfd = (int)a1;
+			const char *rawPath = (const char *)(uintptr_t)a2;
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(dirfd, rawPath, resolved, sizeof(resolved));
+			if (plen == 0) return -ENOENT;
+			uint8_t stRaw[40];
+			return (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)stRaw) == 0) ? 0 : -ENOENT;
+		}
+
+		case SYS_statfs64:
+		case SYS_fstatfs64: {
+			struct statfs *sf = (struct statfs *)(uintptr_t)a3;
+			if (!sf) return -EINVAL;
+			memset(sf, 0, sizeof(*sf));
+			sf->f_bsize   = 4096;
+			sf->f_frsize  = 4096;
+			sf->f_blocks  = 262144; /* 1 GB nominal VFS */
+			sf->f_bfree   = 131072;
+			sf->f_bavail  = 131072;
+			sf->f_namelen = 255;
+			return 0;
+		}
+
+		case SYS_readlinkat:
+			return -EINVAL;
+
+		case SYS_fchmod:
+		case SYS_fchmodat:
+		case SYS_utimensat_time64:
+			return 0;
+
+		case SYS_truncate64: {
+			const char *rawPath = (const char *)(uintptr_t)a1;
+			int64_t len = (int64_t)((uint64_t)(uint32_t)a2 | ((uint64_t)(uint32_t)a3 << 32));
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(AT_FDCWD, rawPath, resolved, sizeof(resolved));
+			if (plen == 0) return -ENOENT;
+			int64_t h = rbc_file_open_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, 2);
+			if (h <= 0) return -ENOENT;
+			int ok = (int)rbc_file_truncate(h, len);
+			rbc_file_close(h);
+			return ok ? 0 : -EIO;
 		}
 
 		case SYS__llseek: {
@@ -450,13 +851,23 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 				}
 				int64_t h = lookup_fd(dirfd);
 				if (h <= 0) return -EBADF;
+				int slot = dirfd - RUNNER_FD_BASE;
+				if (g_fd_is_dir[slot]) {
+					size_t pl = cstr_len(g_fd_paths[slot]);
+					if (pl == 0 || rbc_file_stat_mem((int64_t)(uintptr_t)g_fd_paths[slot], (int64_t)pl, (int64_t)(uintptr_t)raw) < 0) {
+						return -EIO;
+					}
+					fill_statx_from_runner40(stx, raw);
+					return 0;
+				}
 				if (rbc_file_fstat_mem(h, (int64_t)(uintptr_t)raw) < 0) return -EIO;
 				fill_statx_from_runner40(stx, raw);
 				return 0;
 			}
-			size_t plen = cstr_len(path);
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(dirfd, path, resolved, sizeof(resolved));
 			if (plen == 0) return -ENOENT;
-			if (rbc_file_stat_mem((int64_t)(uintptr_t)path, (int64_t)plen, (int64_t)(uintptr_t)raw) < 0) {
+			if (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)raw) < 0) {
 				return -ENOENT;
 			}
 			fill_statx_from_runner40(stx, raw);
@@ -464,26 +875,34 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		}
 
 		case SYS_unlinkat: {
+			int dirfd = (int)a1;
 			const char *path = (const char *)(uintptr_t)a2;
-			size_t plen = cstr_len(path);
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(dirfd, path, resolved, sizeof(resolved));
 			if (plen == 0) return -ENOENT;
-			return (rbc_file_unlink_mem((int64_t)(uintptr_t)path, (int64_t)plen) == 0) ? 0 : -ENOENT;
+			return (rbc_file_unlink_mem((int64_t)(uintptr_t)resolved, (int64_t)plen) == 0) ? 0 : -ENOENT;
 		}
 
 		case SYS_mkdirat: {
+			int dirfd = (int)a1;
 			const char *path = (const char *)(uintptr_t)a2;
-			size_t plen = cstr_len(path);
+			char resolved[1024];
+			size_t plen = resolve_vfs_path(dirfd, path, resolved, sizeof(resolved));
 			if (plen == 0) return -EINVAL;
-			return (rbc_file_mkdir_mem((int64_t)(uintptr_t)path, (int64_t)plen) == 0) ? 0 : -EIO;
+			return (rbc_file_mkdir_mem((int64_t)(uintptr_t)resolved, (int64_t)plen) == 0) ? 0 : -EIO;
 		}
 
 		case SYS_renameat2: {
+			int oldfd = (int)a1;
 			const char *oldp = (const char *)(uintptr_t)a2;
+			int newfd = (int)a3;
 			const char *newp = (const char *)(uintptr_t)a4;
-			size_t ol = cstr_len(oldp), nl = cstr_len(newp);
+			char rOld[1024], rNew[1024];
+			size_t ol = resolve_vfs_path(oldfd, oldp, rOld, sizeof(rOld));
+			size_t nl = resolve_vfs_path(newfd, newp, rNew, sizeof(rNew));
 			if (ol == 0 || nl == 0) return -EINVAL;
-			return (rbc_file_rename_mem((int64_t)(uintptr_t)oldp, (int64_t)ol,
-			                            (int64_t)(uintptr_t)newp, (int64_t)nl) == 0) ? 0 : -ENOENT;
+			return (rbc_file_rename_mem((int64_t)(uintptr_t)rOld, (int64_t)ol,
+			                            (int64_t)(uintptr_t)rNew, (int64_t)nl) == 0) ? 0 : -ENOENT;
 		}
 
 		case SYS_ioctl: {
@@ -546,11 +965,73 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		case SYS_getpid:
 			return (long)rbc_sys_pid();
 
-		case SYS_gettid:
-		case SYS_set_tid_address:
-			return 1;
+		case SYS_getrandom: {
+			uint8_t *dst = (uint8_t *)(uintptr_t)a1;
+			size_t len = (size_t)a2;
+			if (!dst && len > 0) return -EFAULT;
+			size_t off = 0;
+			while (off < len) {
+				uint64_t rnd = (uint64_t)rbc_crypto_random_i64();
+				size_t chunk = (len - off >= 8u) ? 8u : (len - off);
+				memcpy(dst + off, &rnd, chunk);
+				off += chunk;
+			}
+			return (long)len;
+		}
 
-		case SYS_futex_time64:
+		case SYS_gettid:
+			return (long)rbc_thread_current_id();
+
+		case SYS_set_tid_address:
+			return (long)rbc_thread_current_id();
+
+		case SYS_sched_yield:
+			rbc_thread_yield();
+			return 0;
+
+		case SYS_sched_getaffinity: {
+			size_t cpusetsize = (size_t)a2;
+			unsigned char *mask = (unsigned char *)(uintptr_t)a3;
+			if (!mask || cpusetsize == 0) return -EINVAL;
+			memset(mask, 0, cpusetsize);
+			int64_t cpus = rbc_sys_cpu_count();
+			if (cpus < 1) cpus = 1;
+			size_t maxBits = cpusetsize * 8u;
+			if ((size_t)cpus > maxBits) cpus = (int64_t)maxBits;
+			for (int64_t c = 0; c < cpus; ++c) {
+				mask[c >> 3] |= (unsigned char)(1u << (c & 7));
+			}
+			return (long)cpusetsize;
+		}
+
+		case SYS_nanosleep: {
+			const struct { int64_t tv_sec; int64_t tv_nsec; } *req = (const void *)(uintptr_t)a1;
+			if (req) {
+				int64_t ms = req->tv_sec * 1000LL + (req->tv_nsec + 999999LL) / 1000000LL;
+				if (ms > 0) rbc_sys_sleep_ms(ms);
+			}
+			return 0;
+		}
+
+		case SYS_futex_time64: {
+			uint32_t addr = (uint32_t)(uintptr_t)a1;
+			int cmd = (int)a2 & 127;
+			uint32_t val = (uint32_t)a3;
+			if (cmd == FUTEX_WAIT || cmd == 9 /* FUTEX_WAIT_BITSET */) {
+				int64_t timeoutNs = -1LL;
+				if (a4) {
+					const int64_t *ts64 = (const int64_t *)(uintptr_t)a4;
+					timeoutNs = ts64[0] * 1000000000LL + ts64[1];
+					if (timeoutNs < 0) timeoutNs = 0;
+				}
+				return (long)rbc_thread_futex_wait((int64_t)addr, (int64_t)val, timeoutNs);
+			}
+			if (cmd == FUTEX_WAKE || cmd == 10 /* FUTEX_WAKE_BITSET */) {
+				return (long)rbc_thread_futex_wake((int64_t)addr, (int64_t)(int32_t)val);
+			}
+			return 0;
+		}
+
 		case SYS_rt_sigprocmask:
 		case SYS_rt_sigaction:
 			return 0;
