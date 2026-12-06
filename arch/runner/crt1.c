@@ -25,6 +25,7 @@ __attribute__((import_module("System"), import_name("argvCopyMem")))
 extern int64_t rbc_sys_argv_copy_mem(int64_t index, int64_t dstPtr, int64_t maxLen);
 
 extern int  main(int argc, char **argv);
+extern int  chdir(const char *path);
 extern void __runner_fini(void);
 extern void *malloc(size_t size);
 extern void free(void *ptr);
@@ -78,7 +79,7 @@ static void __runner_run_tls_dtors(void)
 
 static char  g_crt_arg_storage[RUNNER_CRT_MAX_ARGS][RUNNER_CRT_MAX_ARGLEN];
 static char *g_crt_argv[RUNNER_CRT_MAX_ARGS + 2];
-static char  g_crt_progname[] = "app.ran";
+static char  g_crt_progname[RUNNER_CRT_MAX_ARGLEN] = "app.ran";
 
 typedef struct {
 	void (*fn_cxa)(void *);
@@ -249,6 +250,12 @@ __attribute__((visibility("default")))
 int _start(void)
 {
 	__runner_register_thread_entry((uint32_t)(uintptr_t)&__runner_thread_trampoline);
+
+	char init_cwd[512];
+	if (rbc_sys_argv_copy_mem(-1, (int64_t)(uintptr_t)init_cwd, (int64_t)sizeof(init_cwd)) > 0) {
+		chdir(init_cwd);
+	}
+	rbc_sys_argv_copy_mem(-2, (int64_t)(uintptr_t)g_crt_progname, (int64_t)sizeof(g_crt_progname));
 
 	int64_t raw_argc = rbc_sys_argc();
 	if (raw_argc < 0) raw_argc = 0;

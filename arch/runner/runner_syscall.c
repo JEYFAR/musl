@@ -386,6 +386,12 @@ static int     g_fd_flags[RUNNER_MAX_FDS];
 static int     g_fd_is_dir[RUNNER_MAX_FDS];
 static int64_t g_fd_dir_pos[RUNNER_MAX_FDS];
 static char    g_fd_paths[RUNNER_MAX_FDS][512];
+
+/* Virtual pipe fds [2000..2255] for in-process pipe() / cmUVProcessChain */
+#define RUNNER_PIPE_FD_BASE 2000
+#define RUNNER_MAX_PIPES    128
+static uint8_t  g_pipe_used[RUNNER_MAX_PIPES];
+static uint32_t g_umask_val = 0022u;
 static char    g_cwd[1024] = "/tmp";
 
 static int alloc_fd_ex(int64_t handle, int flags, int is_dir, const char *path)
@@ -697,6 +703,12 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
 		case SYS_close: {
 			int fd = (int)a1;
+			if (fd >= RUNNER_PIPE_FD_BASE && fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2) {
+				int idx = (fd - RUNNER_PIPE_FD_BASE) / 2;
+				int endBit = ((fd - RUNNER_PIPE_FD_BASE) & 1) ? 2 : 1;
+				g_pipe_used[idx] &= (uint8_t)~endBit;
+				return 0;
+			}
 			if (fd >= 0 && fd < RUNNER_FD_BASE) return 0;
 			int64_t h = lookup_fd(fd);
 			if (h <= 0) return -EBADF;
@@ -1050,6 +1062,51 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return 0;
 		}
 
+		case SYS_pipe2: {
+			int *fds = (int *)(uintptr_t)a1;
+			if (!fds) return -EFAULT;
+			for (int i = 0; i < RUNNER_MAX_PIPES; ++i) {
+				if (g_pipe_used[i] == 0) {
+					g_pipe_used[i] = 3;
+					fds[0] = RUNNER_PIPE_FD_BASE + i * 2;
+					fds[1] = RUNNER_PIPE_FD_BASE + i * 2 + 1;
+					return 0;
+				}
+			}
+			return -EMFILE;
+		}
+
+		case SYS_uname: {
+			struct {
+				char sysname[65];
+				char nodename[65];
+				char release[65];
+				char version[65];
+				char machine[65];
+				char domainname[65];
+			} *u = (void *)(uintptr_t)a1;
+			if (!u) return -EFAULT;
+			memset(u, 0, sizeof(*u));
+			memcpy(u->sysname, "Linux", 6);
+			memcpy(u->nodename, "runner", 7);
+			memcpy(u->release, "6.0.0-runner", 13);
+			memcpy(u->version, "Runner SubOS", 13);
+			memcpy(u->machine, "x86_64", 7);
+			return 0;
+		}
+
+		case SYS_umask: {
+			uint32_t old = g_umask_val;
+			g_umask_val = (uint32_t)a1 & 0777u;
+			return (long)old;
+		}
+
+		case SYS_dup3:
+			return (long)a2;
+
+		case SYS_getppid:
+			return 1;
+
 		case SYS_rt_sigprocmask:
 		case SYS_rt_sigaction:
 			return 0;
@@ -1062,4 +1119,11 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		default:
 			return -ENOSYS;
 	}
+}
+
+struct passwd;
+struct passwd *getpwnam(const char *name)
+{
+	(void)name;
+	return NULL;
 }
