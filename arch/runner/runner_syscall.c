@@ -183,7 +183,9 @@ static void ensure_libc_init(void)
 	g_main_thread.prev = &g_main_thread;
 	g_main_thread.next = &g_main_thread;
 	g_main_thread.tid = 1;
+	g_main_thread.detach_state = DT_JOINABLE;
 	g_main_thread.locale = &libc.global_locale;
+	g_main_thread.robust_list.head = &g_main_thread.robust_list.head;
 	g_main_thread.tsd = g_main_tsd;
 }
 
@@ -277,6 +279,7 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	td->next         = td;
 	td->tid          = a_fetch_add(&g_next_tid, 1);
 	td->locale       = &libc.global_locale;
+	td->robust_list.head = &td->robust_list.head;
 	td->tsd          = tsd;
 	td->map_base     = raw;
 	td->map_size     = total;
@@ -545,7 +548,23 @@ struct runner_statx {
 	uint64_t spare[14];
 };
 
-static void fill_statx_from_runner40(struct runner_statx *out, const uint8_t raw[40])
+static uint64_t hash_vfs_path_ino(const char *path)
+{
+	if (!path || !path[0]) return 1ull;
+	size_t len = 0;
+	while (path[len]) len++;
+	while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\')) len--;
+	uint64_t h = 14695981039346656037ull;
+	for (size_t i = 0; i < len; ++i) {
+		unsigned char c = (unsigned char)path[i];
+		if (c == '\\') c = '/';
+		h ^= (uint64_t)c;
+		h *= 1099511628211ull;
+	}
+	return h ? h : 1ull;
+}
+
+static void fill_statx_from_runner40(struct runner_statx *out, const uint8_t raw[40], const char *path)
 {
 	int64_t  sz = 0, mt = 0, ct = 0, at = 0;
 	uint32_t ftype = 0, attrs = 0;
@@ -558,10 +577,12 @@ static void fill_statx_from_runner40(struct runner_statx *out, const uint8_t raw
 	(void)attrs;
 
 	memset(out, 0, sizeof(*out));
-	out->stx_mask    = 0x7ffu;
-	out->stx_blksize = 4096u;
-	out->stx_nlink   = 1u;
-	out->stx_mode    = (ftype == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
+	out->stx_mask      = 0x7ffu;
+	out->stx_blksize   = 4096u;
+	out->stx_nlink     = 1u;
+	out->stx_dev_minor = 1u;
+	out->stx_ino       = hash_vfs_path_ino(path);
+	out->stx_mode      = (ftype == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
 	out->stx_size    = (sz >= 0) ? (uint64_t)sz : 0ull;
 	out->stx_blocks  = (out->stx_size + 511ull) / 512ull;
 	out->stx_mtime.tv_sec  = mt / 1000000000LL;
@@ -887,11 +908,11 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 					if (pl == 0 || rbc_file_stat_mem((int64_t)(uintptr_t)g_fd_paths[slot], (int64_t)pl, (int64_t)(uintptr_t)raw) < 0) {
 						return -EIO;
 					}
-					fill_statx_from_runner40(stx, raw);
+					fill_statx_from_runner40(stx, raw, g_fd_paths[slot]);
 					return 0;
 				}
 				if (rbc_file_fstat_mem(h, (int64_t)(uintptr_t)raw) < 0) return -EIO;
-				fill_statx_from_runner40(stx, raw);
+				fill_statx_from_runner40(stx, raw, g_fd_paths[slot]);
 				return 0;
 			}
 			char resolved[1024];
@@ -900,7 +921,7 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			if (rbc_file_stat_mem((int64_t)(uintptr_t)resolved, (int64_t)plen, (int64_t)(uintptr_t)raw) < 0) {
 				return -ENOENT;
 			}
-			fill_statx_from_runner40(stx, raw);
+			fill_statx_from_runner40(stx, raw, resolved);
 			return 0;
 		}
 
@@ -1101,8 +1122,36 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			return (long)old;
 		}
 
+		case SYS_dup:
+			return (long)a1;
+
 		case SYS_dup3:
 			return (long)a2;
+
+		case SYS_fchown:
+		case SYS_fchownat:
+		case SYS_prlimit64:
+			return 0;
+
+		case SYS_getrusage: {
+			void *ru = (void *)(uintptr_t)a2;
+			if (ru) memset(ru, 0, 144); /* sizeof(struct rusage) on LP64 */
+			return 0;
+		}
+
+		case SYS_pread64: {
+			int fd = (int)a1;
+			uint8_t *buf = (uint8_t *)(uintptr_t)a2;
+			size_t len = (size_t)a3;
+			int64_t off = (int64_t)a4;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			int64_t saved = rbc_file_seek(h, 0, SEEK_CUR);
+			if (rbc_file_seek(h, off, SEEK_SET) < 0) return -EINVAL;
+			int64_t got = rbc_file_read_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len);
+			if (saved >= 0) rbc_file_seek(h, saved, SEEK_SET);
+			return (got < 0) ? -EIO : (long)got;
+		}
 
 		case SYS_getppid:
 			return 1;
@@ -1126,4 +1175,46 @@ struct passwd *getpwnam(const char *name)
 {
 	(void)name;
 	return NULL;
+}
+
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result)
+{
+	(void)name; (void)pwd; (void)buf; (void)buflen;
+	if (result) *result = NULL;
+	return 0;
+}
+
+int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result)
+{
+	(void)uid; (void)pwd; (void)buf; (void)buflen;
+	if (result) *result = NULL;
+	return 0;
+}
+
+int setjmp(void *env)
+{
+	(void)env;
+	return 0;
+}
+
+void longjmp(void *env, int val)
+{
+	(void)env; (void)val;
+	__builtin_trap();
+}
+
+pid_t getsid(pid_t pid)
+{
+	return (pid == 0) ? (pid_t)rbc_sys_pid() : pid;
+}
+
+int gethostname(char *name, size_t len)
+{
+	static const char host[] = "runner-subos";
+	if (!name || len == 0) return -1;
+	size_t n = sizeof(host) - 1;
+	if (n >= len) n = len - 1;
+	memcpy(name, host, n);
+	name[n] = '\0';
+	return 0;
 }

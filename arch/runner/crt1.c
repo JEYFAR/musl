@@ -34,9 +34,8 @@ extern void __runner_register_thread_entry(uint32_t table_slot);
 extern int  __runner_futex_wait(volatile int *addr, int expected);
 extern int  __runner_futex_wake(volatile int *addr, int count);
 
-#define RUNNER_CRT_MAX_ARGS   64
-#define RUNNER_CRT_MAX_ARGLEN 512
-#define RUNNER_CRT_MAX_ATEXIT 64
+#define RUNNER_CRT_MAX_ARGLEN 4096
+#define RUNNER_CRT_MAX_ATEXIT 256
 #define RUNNER_PTHREAD_KEYS_MAX 128
 #define RUNNER_TLS_DTOR_SLOT    (RUNNER_PTHREAD_KEYS_MAX - 1u)
 
@@ -77,9 +76,92 @@ static void __runner_run_tls_dtors(void)
 	}
 }
 
-static char  g_crt_arg_storage[RUNNER_CRT_MAX_ARGS][RUNNER_CRT_MAX_ARGLEN];
-static char *g_crt_argv[RUNNER_CRT_MAX_ARGS + 2];
 static char  g_crt_progname[RUNNER_CRT_MAX_ARGLEN] = "app.ran";
+
+/* ============================================================================
+ * Per-module qsort / qsort_r / bsearch (viven en crt1.o para invocar
+ * comparadores sobre la tabla de funciones del propio .ran!)
+ * ============================================================================ */
+static void crt_swap_bytes(unsigned char *a, unsigned char *b, size_t n)
+{
+	while (n >= 8u) {
+		uint64_t t;
+		__builtin_memcpy(&t, a, 8u);
+		__builtin_memcpy(a, b, 8u);
+		__builtin_memcpy(b, &t, 8u);
+		a += 8u; b += 8u; n -= 8u;
+	}
+	while (n--) {
+		unsigned char t = *a;
+		*a++ = *b;
+		*b++ = t;
+	}
+}
+
+static void crt_sift_down(unsigned char *base, size_t start, size_t end, size_t size,
+                          int (*cmp)(const void *, const void *, void *), void *arg)
+{
+	size_t root = start;
+	for (;;) {
+		size_t child = root * 2u + 1u;
+		if (child >= end) break;
+		if (child + 1u < end &&
+		    cmp(base + child * size, base + (child + 1u) * size, arg) < 0)
+			child++;
+		if (cmp(base + root * size, base + child * size, arg) < 0) {
+			crt_swap_bytes(base + root * size, base + child * size, size);
+			root = child;
+		} else {
+			break;
+		}
+	}
+}
+
+__attribute__((visibility("default")))
+void qsort_r(void *base, size_t nmemb, size_t size,
+             int (*cmp)(const void *, const void *, void *), void *arg)
+{
+	if (!base || nmemb < 2u || size == 0u || !cmp) return;
+	unsigned char *b = (unsigned char *)base;
+	for (size_t i = nmemb / 2u; i > 0u; --i)
+		crt_sift_down(b, i - 1u, nmemb, size, cmp, arg);
+	for (size_t end = nmemb; end > 1u; --end) {
+		crt_swap_bytes(b, b + (end - 1u) * size, size);
+		crt_sift_down(b, 0u, end - 1u, size, cmp, arg);
+	}
+}
+
+static int crt_qsort_tramp(const void *a, const void *b, void *ctx)
+{
+	int (*cmp)(const void *, const void *) = (int (*)(const void *, const void *))ctx;
+	return cmp(a, b);
+}
+
+__attribute__((visibility("default")))
+void qsort(void *base, size_t nmemb, size_t size,
+           int (*cmp)(const void *, const void *))
+{
+	if (!base || nmemb < 2u || size == 0u || !cmp) return;
+	qsort_r(base, nmemb, size, crt_qsort_tramp, (void *)cmp);
+}
+
+__attribute__((visibility("default")))
+void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
+              int (*cmp)(const void *, const void *))
+{
+	if (!base || !cmp || size == 0u) return (void *)0;
+	const unsigned char *b = (const unsigned char *)base;
+	size_t lo = 0u, hi = nmemb;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2u;
+		const void *elem = b + mid * size;
+		int c = cmp(key, elem);
+		if (c < 0) hi = mid;
+		else if (c > 0) lo = mid + 1u;
+		else return (void *)elem;
+	}
+	return (void *)0;
+}
 
 typedef struct {
 	void (*fn_cxa)(void *);
@@ -259,22 +341,34 @@ int _start(void)
 
 	int64_t raw_argc = rbc_sys_argc();
 	if (raw_argc < 0) raw_argc = 0;
-	if (raw_argc > RUNNER_CRT_MAX_ARGS) raw_argc = RUNNER_CRT_MAX_ARGS;
 
+	char **argv_vec = (char **)malloc((size_t)(raw_argc + 2) * sizeof(char *));
 	int argc = 0;
-	g_crt_argv[argc++] = g_crt_progname;
-
-	for (int64_t i = 0; i < raw_argc; ++i) {
-		int64_t copied = rbc_sys_argv_copy_mem(
-			i,
-			(int64_t)(uintptr_t)g_crt_arg_storage[i],
-			(int64_t)RUNNER_CRT_MAX_ARGLEN);
-		if (copied >= 0) {
-			g_crt_argv[argc++] = g_crt_arg_storage[i];
+	if (argv_vec) {
+		argv_vec[argc++] = g_crt_progname;
+		char *scratch = (char *)malloc(RUNNER_CRT_MAX_ARGLEN);
+		if (scratch) {
+			for (int64_t i = 0; i < raw_argc; ++i) {
+				int64_t copied = rbc_sys_argv_copy_mem(
+					i, (int64_t)(uintptr_t)scratch, (int64_t)RUNNER_CRT_MAX_ARGLEN);
+				if (copied >= 0) {
+					size_t len = (size_t)copied;
+					char *arg_copy = (char *)malloc(len + 1u);
+					if (arg_copy) {
+						__builtin_memcpy(arg_copy, scratch, len);
+						arg_copy[len] = '\0';
+						argv_vec[argc++] = arg_copy;
+					}
+				}
+			}
+			free(scratch);
 		}
+		argv_vec[argc] = (char *)0;
 	}
-	g_crt_argv[argc] = (char *)0;
-	int rc = main(argc, g_crt_argv);
+	static char *fallback_argv[2];
+	fallback_argv[0] = g_crt_progname;
+	fallback_argv[1] = (char *)0;
+	int rc = main(argc ? argc : 1, argv_vec ? argv_vec : fallback_argv);
 
 	__runner_run_tls_dtors();
 
