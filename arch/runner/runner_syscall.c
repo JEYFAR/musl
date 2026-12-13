@@ -34,6 +34,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
+#include <setjmp.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <time.h>
@@ -131,6 +132,9 @@ extern int64_t rbc_sys_cpu_count(void);
 
 __attribute__((import_module("System"), import_name("exit")))
 extern int64_t rbc_sys_exit(int64_t code);
+
+__attribute__((import_module("System"), import_name("longjmp")))
+extern int64_t rbc_sys_longjmp(int64_t envPtr, int64_t val);
 
 __attribute__((import_module("Thread"), import_name("currentId")))
 extern int64_t rbc_thread_current_id(void);
@@ -989,6 +993,8 @@ static int64_t posix_flags_to_runner_mode(int flags)
 	if (flags & O_TRUNC) return 1;
 	return 2; /* ReadWrite (OpenOrCreate) */
 }
+
+static long runner_exec_impl(const char *path, char *const argv[], char *const envp[], int searchPath);
 
 /* ============================================================================
  * Despachador Central __runner_syscall(n, a1..a6)
@@ -2287,6 +2293,13 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			rbc_sys_exit((int64_t)a1);
 			return 0;
 
+		case SYS_execve:
+			return runner_exec_impl(
+				(const char *)(uintptr_t)a1,
+				(char *const *)(uintptr_t)a2,
+				(char *const *)(uintptr_t)a3,
+				0);
+
 		default:
 			return -ENOSYS;
 	}
@@ -2313,15 +2326,45 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct p
 	return 0;
 }
 
-int setjmp(void *env)
+__attribute__((visibility("default")))
+int (setjmp)(jmp_buf env)
 {
 	(void)env;
 	return 0;
 }
 
-void longjmp(void *env, int val)
+__attribute__((visibility("default")))
+int _setjmp(jmp_buf env)
 {
-	(void)env; (void)val;
+	(void)env;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+int sigsetjmp(sigjmp_buf env, int savemask)
+{
+	(void)env; (void)savemask;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+_Noreturn void longjmp(jmp_buf env, int val)
+{
+	rbc_sys_longjmp((int64_t)(uintptr_t)env, (int64_t)val);
+	__builtin_trap();
+}
+
+__attribute__((visibility("default")))
+_Noreturn void _longjmp(jmp_buf env, int val)
+{
+	rbc_sys_longjmp((int64_t)(uintptr_t)env, (int64_t)val);
+	__builtin_trap();
+}
+
+__attribute__((visibility("default")))
+_Noreturn void siglongjmp(sigjmp_buf env, int val)
+{
+	rbc_sys_longjmp((int64_t)(uintptr_t)env, (int64_t)val);
 	__builtin_trap();
 }
 
@@ -3192,4 +3235,75 @@ char *dlerror(void)
 	if (!g_dl_has_err) return NULL;
 	g_dl_has_err = 0;
 	return g_dl_err;
+}
+
+static int runner_resolve_exec_path(const char *file, int searchPath, char *out, size_t cap)
+{
+	if (!file || !file[0] || !out || cap < 16) return 0;
+	if (searchPath && strchr(file, '/') == NULL) {
+		const char *pathEnv = getenv("PATH");
+		if (pathEnv && pathEnv[0]) {
+			const char *p = pathEnv;
+			size_t fl = cstr_len(file);
+			while (*p) {
+				const char *sep = strchr(p, ':');
+				size_t dl = sep ? (size_t)(sep - p) : cstr_len(p);
+				if (dl > 0 && dl + fl + 7 < cap) {
+					char cand[1024];
+					memcpy(cand, p, dl);
+					size_t pos = dl;
+					if (cand[pos - 1] != '/') cand[pos++] = '/';
+					memcpy(cand + pos, file, fl + 1);
+					if (runner_vfs_file_exists(cand)) {
+						memcpy(out, cand, pos + fl + 1);
+						return 1;
+					}
+					if (!runner_has_ran_suffix(cand)) {
+						memcpy(cand + pos + fl, ".ran", 5);
+						if (runner_vfs_file_exists(cand)) {
+							memcpy(out, cand, pos + fl + 5);
+							return 1;
+						}
+					}
+				}
+				if (!sep) break;
+				p = sep + 1;
+			}
+		}
+	}
+	return runner_resolve_ran_path(file, searchPath, out, cap);
+}
+
+static long runner_exec_impl(const char *path, char *const argv[], char *const envp[], int searchPath)
+{
+	if (!path || !path[0]) return -ENOENT;
+	char resolved[1024];
+	if (!runner_resolve_exec_path(path, searchPath, resolved, sizeof(resolved))) {
+		return -ENOENT;
+	}
+	fflush(NULL);
+	pid_t pid = -1;
+	int err = runner_spawn_impl(&pid, resolved, 0, NULL, NULL, argv, envp);
+	if (err != 0) return -(long)err;
+	int st = 0;
+	if (waitpid(pid, &st, 0) < 0) {
+		_Exit(1);
+	}
+	_Exit(WIFEXITED(st) ? WEXITSTATUS(st) : 1);
+}
+
+__attribute__((visibility("default")))
+int execvpe(const char *file, char *const argv[], char *const envp[])
+{
+	long rc = runner_exec_impl(file, argv, envp, 1);
+	errno = (int)(-rc);
+	return -1;
+}
+
+extern char **__environ;
+
+__attribute__((visibility("default")))
+int execvp(const char *file, char *const argv[])
+{
+	return execvpe(file, argv, __environ);
 }
