@@ -26,7 +26,10 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <time.h>
@@ -196,6 +199,12 @@ extern int64_t rbc_net_shutdown(int64_t handle, int64_t mode);
 
 __attribute__((import_module("Net"), import_name("close")))
 extern int64_t rbc_net_close(int64_t handle);
+
+__attribute__((import_module("Net"), import_name("interfacesMem")))
+extern int64_t rbc_net_interfaces_mem(int64_t outPtr, int64_t maxEntries);
+
+__attribute__((import_module("Net"), import_name("udpMulticastMem")))
+extern int64_t rbc_net_udp_multicast_mem(int64_t handle, int64_t isJoin, int64_t groupPtr20, int64_t ifacePtr20);
 
 /* ============================================================================
  * Estado de Hilo Principal (TP / errno / locale / TSD) y Pthreads sobre Runner
@@ -431,9 +440,27 @@ int faccessat(int fd, const char *filename, int amode, int flag)
  * ============================================================================ */
 #define RUNNER_MAX_FDS 256
 #define RUNNER_FD_BASE 3
-#define RUNNER_FD_FILE 0
-#define RUNNER_FD_DIR  1
-#define RUNNER_FD_SOCK 2
+#define RUNNER_FD_FILE  0
+#define RUNNER_FD_DIR   1
+#define RUNNER_FD_SOCK  2
+#define RUNNER_FD_EPOLL 3
+
+#define RUNNER_MAX_EPOLLS   16
+#define RUNNER_MAX_EP_ITEMS 128
+
+struct runner_epoll_item {
+	int      used;
+	int      fd;
+	uint32_t events;
+	epoll_data_t data;
+};
+
+struct runner_epoll_instance {
+	int used;
+	struct runner_epoll_item items[RUNNER_MAX_EP_ITEMS];
+};
+
+static struct runner_epoll_instance g_epolls[RUNNER_MAX_EPOLLS];
 static int64_t g_fd_handles[RUNNER_MAX_FDS];
 static int     g_fd_flags[RUNNER_MAX_FDS];
 static int     g_fd_is_dir[RUNNER_MAX_FDS];
@@ -875,9 +902,12 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			g_fd_sock_keepalive[slot] = 0;
 			g_fd_dir_pos[slot] = 0;
 			g_fd_paths[slot][0] = '\0';
-			if (kind == RUNNER_FD_SOCK)     rbc_net_close(h);
-			else if (kind == RUNNER_FD_DIR) rbc_dir_close(h);
-			else                            rbc_file_close(h);
+			if (kind == RUNNER_FD_SOCK)       rbc_net_close(h);
+			else if (kind == RUNNER_FD_EPOLL) {
+				if (h >= 1 && h <= RUNNER_MAX_EPOLLS) g_epolls[h - 1].used = 0;
+			}
+			else if (kind == RUNNER_FD_DIR)   rbc_dir_close(h);
+			else                              rbc_file_close(h);
 			return 0;
 		}
 
@@ -1361,6 +1391,10 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 					if (rc == 0) g_fd_sock_reuse[slot] = v ? 1 : 0;
 					return (long)rc;
 				}
+				if (optname == SO_BROADCAST) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					return (long)rbc_net_sock_opt(h, 8, v ? 1 : 0);
+				}
 				if (optname == SO_KEEPALIVE) {
 					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
 					int64_t rc = rbc_net_sock_opt(h, 4, v ? 1 : 0);
@@ -1381,14 +1415,220 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 				}
 				return -ENOPROTOOPT;
 			}
+			if (level == IPPROTO_IP) {
+				if (optname == IP_MULTICAST_TTL) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					return (long)rbc_net_sock_opt(h, 9, v);
+				}
+				if (optname == IP_MULTICAST_LOOP) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					return (long)rbc_net_sock_opt(h, 10, v ? 1 : 0);
+				}
+				if (optname == IP_ADD_MEMBERSHIP || optname == IP_DROP_MEMBERSHIP) {
+					if (!optval || optlen < (socklen_t)sizeof(struct ip_mreq)) return -EINVAL;
+					const struct ip_mreq *m = (const struct ip_mreq *)optval;
+					uint8_t grpBin[20], ifBin[20];
+					memset(grpBin, 0, sizeof(grpBin));
+					memset(ifBin,  0, sizeof(ifBin));
+					uint16_t fam = 1u;
+					memcpy(grpBin, &fam, 2);
+					memcpy(grpBin + 4, &m->imr_multiaddr, 4);
+					memcpy(ifBin, &fam, 2);
+					memcpy(ifBin + 4, &m->imr_interface, 4);
+					return (long)rbc_net_udp_multicast_mem(
+						h, (optname == IP_ADD_MEMBERSHIP) ? 1 : 0,
+						(int64_t)(uintptr_t)grpBin, (int64_t)(uintptr_t)ifBin);
+				}
+			}
 			if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
 				int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
 				return (long)rbc_net_sock_opt(h, 3, v ? 1 : 0);
 			}
 			if (level == IPPROTO_IPV6) {
+				if (optname == IPV6_MULTICAST_HOPS) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					return (long)rbc_net_sock_opt(h, 9, v);
+				}
+				if (optname == IPV6_MULTICAST_LOOP) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					return (long)rbc_net_sock_opt(h, 10, v ? 1 : 0);
+				}
+				if (optname == IPV6_JOIN_GROUP || optname == IPV6_LEAVE_GROUP) {
+					if (!optval || optlen < (socklen_t)sizeof(struct ipv6_mreq)) return -EINVAL;
+					const struct ipv6_mreq *m6 = (const struct ipv6_mreq *)optval;
+					uint8_t grpBin[20];
+					memset(grpBin, 0, sizeof(grpBin));
+					uint16_t fam = 2u;
+					memcpy(grpBin, &fam, 2);
+					memcpy(grpBin + 4, &m6->ipv6mr_multiaddr, 16);
+					return (long)rbc_net_udp_multicast_mem(
+						h, (optname == IPV6_JOIN_GROUP) ? 1 : 0,
+						(int64_t)(uintptr_t)grpBin, 0);
+				}
 				return 0;
 			}
 			return -ENOPROTOOPT;
+		}
+
+		case SYS_socketpair: {
+			int domain = (int)a1;
+			int type   = (int)a2;
+			int *sv    = (int *)(uintptr_t)a4;
+			int baseType = type & 0xFF;
+			if (!sv) return -EFAULT;
+			if (domain != AF_UNIX && domain != AF_INET) return -EAFNOSUPPORT;
+			if (baseType != SOCK_STREAM) return -EOPNOTSUPP;
+
+			int64_t srvH = rbc_net_sock_create(1, 1);
+			if (srvH < 0) return (long)srvH;
+
+			uint8_t loBin[20];
+			memset(loBin, 0, sizeof(loBin));
+			uint16_t fam = 1u;
+			memcpy(loBin, &fam, 2);
+			loBin[4] = 127; loBin[7] = 1;
+
+			int64_t rc = rbc_net_sock_bind_mem(srvH, (int64_t)(uintptr_t)loBin);
+			if (rc == 0) rc = rbc_net_sock_listen(srvH, 1);
+			uint8_t boundBin[20];
+			memset(boundBin, 0, sizeof(boundBin));
+			if (rc == 0) rc = rbc_net_sock_addr_mem(srvH, 0, (int64_t)(uintptr_t)boundBin);
+			if (rc < 0) { rbc_net_close(srvH); return (long)rc; }
+
+			int64_t cliH = rbc_net_sock_create(1, 1);
+			if (cliH < 0) { rbc_net_close(srvH); return (long)cliH; }
+			rc = rbc_net_sock_connect_mem(cliH, (int64_t)(uintptr_t)boundBin);
+			if (rc < 0) { rbc_net_close(cliH); rbc_net_close(srvH); return (long)rc; }
+
+			int64_t accH = rbc_net_sock_accept_mem(srvH, 0);
+			rbc_net_close(srvH);
+			if (accH < 0) { rbc_net_close(cliH); return (long)accH; }
+
+			int fl = O_RDWR | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+			if (type & SOCK_NONBLOCK) {
+				(void)rbc_net_sock_opt(cliH, 1, 1);
+				(void)rbc_net_sock_opt(accH, 1, 1);
+			}
+			int fd0 = alloc_fd_kind(cliH, fl, RUNNER_FD_SOCK, NULL);
+			int fd1 = (fd0 >= 0) ? alloc_fd_kind(accH, fl, RUNNER_FD_SOCK, NULL) : -EMFILE;
+			if (fd0 < 0 || fd1 < 0) {
+				if (fd0 >= 0) __runner_syscall(SYS_close, fd0, 0, 0, 0, 0, 0);
+				else rbc_net_close(cliH);
+				rbc_net_close(accH);
+				return -EMFILE;
+			}
+			g_fd_sock_family[fd0 - RUNNER_FD_BASE] = AF_INET;
+			g_fd_sock_type[fd0 - RUNNER_FD_BASE]   = SOCK_STREAM;
+			g_fd_sock_family[fd1 - RUNNER_FD_BASE] = AF_INET;
+			g_fd_sock_type[fd1 - RUNNER_FD_BASE]   = SOCK_STREAM;
+			sv[0] = fd0;
+			sv[1] = fd1;
+			return 0;
+		}
+
+		case SYS_epoll_create1: {
+			int epIdx = -1;
+			for (int i = 0; i < RUNNER_MAX_EPOLLS; ++i) {
+				if (!g_epolls[i].used) { epIdx = i; break; }
+			}
+			if (epIdx < 0) return -EMFILE;
+			memset(&g_epolls[epIdx], 0, sizeof(g_epolls[epIdx]));
+			g_epolls[epIdx].used = 1;
+			int epfd = alloc_fd_kind((int64_t)(epIdx + 1), O_RDWR, RUNNER_FD_EPOLL, NULL);
+			if (epfd < 0) { g_epolls[epIdx].used = 0; return epfd; }
+			return epfd;
+		}
+
+		case SYS_epoll_ctl: {
+			int epfd = (int)a1;
+			int op   = (int)a2;
+			int fd   = (int)a3;
+			const struct epoll_event *ev = (const struct epoll_event *)(uintptr_t)a4;
+			int64_t h = lookup_fd(epfd);
+			if (h <= 0 || g_fd_kind[epfd - RUNNER_FD_BASE] != RUNNER_FD_EPOLL) return -EBADF;
+			if (fd == epfd || fd < 0) return -EINVAL;
+			struct runner_epoll_instance *ep = &g_epolls[h - 1];
+			int found = -1, freeSlot = -1;
+			for (int i = 0; i < RUNNER_MAX_EP_ITEMS; ++i) {
+				if (ep->items[i].used && ep->items[i].fd == fd) { found = i; break; }
+				if (!ep->items[i].used && freeSlot < 0) freeSlot = i;
+			}
+			if (op == EPOLL_CTL_ADD) {
+				if (!ev) return -EFAULT;
+				if (found >= 0) return -EEXIST;
+				if (freeSlot < 0) return -ENOMEM;
+				ep->items[freeSlot].used   = 1;
+				ep->items[freeSlot].fd     = fd;
+				ep->items[freeSlot].events = ev->events;
+				ep->items[freeSlot].data   = ev->data;
+				return 0;
+			}
+			if (op == EPOLL_CTL_MOD) {
+				if (!ev) return -EFAULT;
+				if (found < 0) return -ENOENT;
+				ep->items[found].events = ev->events;
+				ep->items[found].data   = ev->data;
+				return 0;
+			}
+			if (op == EPOLL_CTL_DEL) {
+				if (found < 0) return -ENOENT;
+				ep->items[found].used = 0;
+				return 0;
+			}
+			return -EINVAL;
+		}
+
+		case SYS_epoll_pwait: {
+			int epfd = (int)a1;
+			struct epoll_event *outEv = (struct epoll_event *)(uintptr_t)a2;
+			int maxevents = (int)a3;
+			int timeoutMs = (int)a4;
+			int64_t h = lookup_fd(epfd);
+			if (h <= 0 || g_fd_kind[epfd - RUNNER_FD_BASE] != RUNNER_FD_EPOLL) return -EBADF;
+			if (maxevents <= 0 || !outEv) return -EINVAL;
+			struct runner_epoll_instance *ep = &g_epolls[h - 1];
+
+			struct pollfd pfds[RUNNER_MAX_EP_ITEMS];
+			int idxMap[RUNNER_MAX_EP_ITEMS];
+			int pcnt = 0;
+			for (int i = 0; i < RUNNER_MAX_EP_ITEMS; ++i) {
+				if (!ep->items[i].used) continue;
+				short pev = 0;
+				if (ep->items[i].events & (EPOLLIN | EPOLLRDNORM))  pev |= POLLIN;
+				if (ep->items[i].events & (EPOLLOUT | EPOLLWRNORM)) pev |= POLLOUT;
+				pfds[pcnt].fd      = ep->items[i].fd;
+				pfds[pcnt].events  = pev;
+				pfds[pcnt].revents = 0;
+				idxMap[pcnt]       = i;
+				++pcnt;
+			}
+			if (pcnt == 0) {
+				if (timeoutMs > 0) rbc_sys_sleep_ms(timeoutMs);
+				return 0;
+			}
+			struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+			int hasTmo = (timeoutMs >= 0);
+			if (hasTmo) {
+				ts.tv_sec  = timeoutMs / 1000;
+				ts.tv_nsec = (int64_t)(timeoutMs % 1000) * 1000000LL;
+			}
+			long rc = __runner_syscall(SYS_ppoll, (long)(uintptr_t)pfds, (long)pcnt,
+			                           hasTmo ? (long)(uintptr_t)&ts : 0, 0, 0, 0);
+			if (rc < 0) return rc;
+			int readyOut = 0;
+			for (int i = 0; i < pcnt && readyOut < maxevents; ++i) {
+				short r = pfds[i].revents;
+				if (r == 0 || (r & POLLNVAL)) continue;
+				uint32_t eev = 0;
+				if (r & POLLIN)  eev |= EPOLLIN;
+				if (r & POLLOUT) eev |= EPOLLOUT;
+				if (r & POLLERR) eev |= EPOLLERR;
+				if (r & POLLHUP) eev |= EPOLLHUP;
+				outEv[readyOut].events = eev;
+				outEv[readyOut].data   = ep->items[idxMap[i]].data;
+				++readyOut;
+			}
+			return readyOut;
 		}
 
 		case SYS_getsockopt: {
@@ -2036,4 +2276,101 @@ struct hostent *gethostbyname(const char *name)
 	he.h_length    = 4;
 	he.h_addr_list = addrList;
 	return &he;
+}
+
+__attribute__((visibility("default")))
+void freeifaddrs(struct ifaddrs *ifa)
+{
+	while (ifa) {
+		struct ifaddrs *next = ifa->ifa_next;
+		free(ifa->ifa_name);
+		free(ifa->ifa_addr);
+		free(ifa->ifa_netmask);
+		free(ifa->ifa_broadaddr);
+		free(ifa);
+		ifa = next;
+	}
+}
+
+__attribute__((visibility("default")))
+int getifaddrs(struct ifaddrs **ifap)
+{
+	if (!ifap) { errno = EFAULT; return -1; }
+	*ifap = NULL;
+
+	uint8_t rawBuf[64 * 64];
+	int64_t count = rbc_net_interfaces_mem((int64_t)(uintptr_t)rawBuf, 64);
+	if (count < 0) {
+		errno = (int)(-count);
+		return -1;
+	}
+
+	struct ifaddrs *head = NULL, *tail = NULL;
+	for (int64_t i = 0; i < count; ++i) {
+		const uint8_t *rec = rawBuf + (size_t)i * 64u;
+		uint16_t fam = 0;
+		uint32_t rflags = 0;
+		uint8_t prefix = rec[34];
+		memcpy(&fam, rec + 32, 2);
+		memcpy(&rflags, rec + 36, 4);
+		if (fam != 1u && fam != 2u) continue;
+
+		struct ifaddrs *node = (struct ifaddrs *)calloc(1, sizeof(struct ifaddrs));
+		if (!node) { freeifaddrs(head); errno = ENOMEM; return -1; }
+
+		size_t nlen = cstr_len((const char *)rec);
+		node->ifa_name = (char *)malloc(nlen + 1u);
+		if (!node->ifa_name) { free(node); freeifaddrs(head); errno = ENOMEM; return -1; }
+		memcpy(node->ifa_name, rec, nlen);
+		node->ifa_name[nlen] = '\0';
+
+		unsigned pflags = 0;
+		if (rflags & 0x01u) pflags |= IFF_UP | IFF_RUNNING;
+		if (rflags & 0x02u) pflags |= IFF_LOOPBACK;
+		if (rflags & 0x04u) pflags |= IFF_BROADCAST;
+		if (rflags & 0x08u) pflags |= IFF_MULTICAST;
+		node->ifa_flags = pflags;
+
+		if (fam == 1u) {
+			struct sockaddr_in *sa  = (struct sockaddr_in *)calloc(1, sizeof(*sa));
+			struct sockaddr_in *nm  = (struct sockaddr_in *)calloc(1, sizeof(*nm));
+			if (!sa || !nm) { free(sa); free(nm); free(node->ifa_name); free(node); freeifaddrs(head); errno = ENOMEM; return -1; }
+			sa->sin_family = AF_INET;
+			memcpy(&sa->sin_addr, rec + 40, 4);
+			nm->sin_family = AF_INET;
+			uint32_t maskH = (prefix == 0u) ? 0u : ((prefix >= 32u) ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32u - prefix)));
+			nm->sin_addr.s_addr = htonl(maskH);
+			node->ifa_addr    = (struct sockaddr *)sa;
+			node->ifa_netmask = (struct sockaddr *)nm;
+			if (pflags & IFF_BROADCAST) {
+				struct sockaddr_in *br = (struct sockaddr_in *)calloc(1, sizeof(*br));
+				if (br) {
+					br->sin_family = AF_INET;
+					br->sin_addr.s_addr = sa->sin_addr.s_addr | ~nm->sin_addr.s_addr;
+					node->ifa_broadaddr = (struct sockaddr *)br;
+				}
+			}
+		} else {
+			struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)calloc(1, sizeof(*sa6));
+			struct sockaddr_in6 *nm6 = (struct sockaddr_in6 *)calloc(1, sizeof(*nm6));
+			if (!sa6 || !nm6) { free(sa6); free(nm6); free(node->ifa_name); free(node); freeifaddrs(head); errno = ENOMEM; return -1; }
+			sa6->sin6_family = AF_INET6;
+			memcpy(&sa6->sin6_addr, rec + 40, 16);
+			nm6->sin6_family = AF_INET6;
+			uint8_t rem = (prefix > 128u) ? 128u : prefix;
+			for (int b = 0; b < 16 && rem > 0; ++b) {
+				uint8_t take = (rem >= 8u) ? 8u : rem;
+				nm6->sin6_addr.s6_addr[b] = (uint8_t)(0xFFu << (8u - take));
+				rem -= take;
+			}
+			node->ifa_addr    = (struct sockaddr *)sa6;
+			node->ifa_netmask = (struct sockaddr *)nm6;
+		}
+
+		if (!head) head = node;
+		else       tail->ifa_next = node;
+		tail = node;
+	}
+	*ifap = head;
+	return 0;
 }
