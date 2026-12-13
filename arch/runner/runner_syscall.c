@@ -20,7 +20,15 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/statfs.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
 #include <dirent.h>
+#include <stdlib.h>
 #include <time.h>
 #include "syscall.h"
 #include "libc.h"
@@ -149,6 +157,45 @@ extern int64_t rbc_dir_entry_type(int64_t handle, int64_t index);
 
 __attribute__((import_module("Dir"), import_name("close")))
 extern int64_t rbc_dir_close(int64_t handle);
+
+__attribute__((import_module("Net"), import_name("sockCreate")))
+extern int64_t rbc_net_sock_create(int64_t family, int64_t sockType);
+
+__attribute__((import_module("Net"), import_name("sockBindMem")))
+extern int64_t rbc_net_sock_bind_mem(int64_t handle, int64_t addrPtr20);
+
+__attribute__((import_module("Net"), import_name("sockListen")))
+extern int64_t rbc_net_sock_listen(int64_t handle, int64_t backlog);
+
+__attribute__((import_module("Net"), import_name("sockAcceptMem")))
+extern int64_t rbc_net_sock_accept_mem(int64_t handle, int64_t outPeerPtr20);
+
+__attribute__((import_module("Net"), import_name("sockConnectMem")))
+extern int64_t rbc_net_sock_connect_mem(int64_t handle, int64_t addrPtr20);
+
+__attribute__((import_module("Net"), import_name("sockSendToMem")))
+extern int64_t rbc_net_sock_sendto_mem(int64_t handle, int64_t bufPtr, int64_t len, int64_t dstAddrPtr20);
+
+__attribute__((import_module("Net"), import_name("sockRecvFromMem")))
+extern int64_t rbc_net_sock_recvfrom_mem(int64_t handle, int64_t bufPtr, int64_t maxLen, int64_t outSrcPtr20);
+
+__attribute__((import_module("Net"), import_name("sockAddrMem")))
+extern int64_t rbc_net_sock_addr_mem(int64_t handle, int64_t isPeer, int64_t outAddrPtr20);
+
+__attribute__((import_module("Net"), import_name("sockOpt")))
+extern int64_t rbc_net_sock_opt(int64_t handle, int64_t optId, int64_t val);
+
+__attribute__((import_module("Net"), import_name("sockPollMem")))
+extern int64_t rbc_net_sock_poll_mem(int64_t entriesPtr, int64_t count, int64_t timeoutMs);
+
+__attribute__((import_module("Net"), import_name("dnsResolveMem")))
+extern int64_t rbc_net_dns_resolve_mem(int64_t hostPtr, int64_t hostLen, int64_t family, int64_t outAddrsPtr, int64_t maxAddrs);
+
+__attribute__((import_module("Net"), import_name("shutdown")))
+extern int64_t rbc_net_shutdown(int64_t handle, int64_t mode);
+
+__attribute__((import_module("Net"), import_name("close")))
+extern int64_t rbc_net_close(int64_t handle);
 
 /* ============================================================================
  * Estado de Hilo Principal (TP / errno / locale / TSD) y Pthreads sobre Runner
@@ -380,13 +427,21 @@ int faccessat(int fd, const char *filename, int amode, int flag)
 }
 
 /* ============================================================================
- * Tabla de Descriptores POSIX (fd 3..66 -> Runner VFS File & Dir Handles)
+ * Tabla de Descriptores POSIX (fd 3..258 -> Runner VFS File, Dir & Socket)
  * ============================================================================ */
-#define RUNNER_MAX_FDS 64
+#define RUNNER_MAX_FDS 256
 #define RUNNER_FD_BASE 3
+#define RUNNER_FD_FILE 0
+#define RUNNER_FD_DIR  1
+#define RUNNER_FD_SOCK 2
 static int64_t g_fd_handles[RUNNER_MAX_FDS];
 static int     g_fd_flags[RUNNER_MAX_FDS];
 static int     g_fd_is_dir[RUNNER_MAX_FDS];
+static int     g_fd_kind[RUNNER_MAX_FDS];
+static int     g_fd_sock_family[RUNNER_MAX_FDS];
+static int     g_fd_sock_type[RUNNER_MAX_FDS];
+static int     g_fd_sock_reuse[RUNNER_MAX_FDS];
+static int     g_fd_sock_keepalive[RUNNER_MAX_FDS];
 static int64_t g_fd_dir_pos[RUNNER_MAX_FDS];
 static char    g_fd_paths[RUNNER_MAX_FDS][512];
 
@@ -397,14 +452,19 @@ static uint8_t  g_pipe_used[RUNNER_MAX_PIPES];
 static uint32_t g_umask_val = 0022u;
 static char    g_cwd[1024] = "/tmp";
 
-static int alloc_fd_ex(int64_t handle, int flags, int is_dir, const char *path)
+static int alloc_fd_kind(int64_t handle, int flags, int kind, const char *path)
 {
 	runner_spin_lock(&g_fd_lock);
 	for (int i = 0; i < RUNNER_MAX_FDS; ++i) {
 		if (g_fd_handles[i] == 0) {
 			g_fd_handles[i] = handle;
 			g_fd_flags[i]   = flags;
-			g_fd_is_dir[i]  = is_dir;
+			g_fd_is_dir[i]  = (kind == RUNNER_FD_DIR) ? 1 : 0;
+			g_fd_kind[i]    = kind;
+			g_fd_sock_family[i]    = 0;
+			g_fd_sock_type[i]      = 0;
+			g_fd_sock_reuse[i]     = 0;
+			g_fd_sock_keepalive[i] = 0;
 			g_fd_dir_pos[i] = 0;
 			g_fd_paths[i][0] = '\0';
 			if (path) {
@@ -418,6 +478,70 @@ static int alloc_fd_ex(int64_t handle, int flags, int is_dir, const char *path)
 	}
 	runner_spin_unlock(&g_fd_lock);
 	return -EMFILE;
+}
+
+static int alloc_fd_ex(int64_t handle, int flags, int is_dir, const char *path)
+{
+	return alloc_fd_kind(handle, flags, is_dir ? RUNNER_FD_DIR : RUNNER_FD_FILE, path);
+}
+
+static uint16_t net_be16(uint16_t v)
+{
+	return (uint16_t)(((v & 0x00FFu) << 8) | ((v & 0xFF00u) >> 8));
+}
+
+static int sockaddr_posix_to_bin20(const struct sockaddr *sa, socklen_t len, uint8_t bin[20])
+{
+	if (!sa || !bin) return -EINVAL;
+	memset(bin, 0, 20);
+	if (sa->sa_family == AF_INET) {
+		if (len < (socklen_t)sizeof(struct sockaddr_in)) return -EINVAL;
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+		uint16_t fam = 1u;
+		uint16_t port = net_be16(sin->sin_port);
+		memcpy(bin + 0, &fam, 2);
+		memcpy(bin + 2, &port, 2);
+		memcpy(bin + 4, &sin->sin_addr, 4);
+		return 0;
+	}
+	if (sa->sa_family == AF_INET6) {
+		if (len < (socklen_t)sizeof(struct sockaddr_in6)) return -EINVAL;
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+		uint16_t fam = 2u;
+		uint16_t port = net_be16(sin6->sin6_port);
+		memcpy(bin + 0, &fam, 2);
+		memcpy(bin + 2, &port, 2);
+		memcpy(bin + 4, &sin6->sin6_addr, 16);
+		return 0;
+	}
+	return -EAFNOSUPPORT;
+}
+
+static void sockaddr_bin20_to_posix(const uint8_t bin[20], struct sockaddr *sa, socklen_t *plen)
+{
+	if (!sa || !plen) return;
+	uint16_t fam = 0, port = 0;
+	memcpy(&fam,  bin + 0, 2);
+	memcpy(&port, bin + 2, 2);
+	if (fam == 1u) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port   = net_be16(port);
+		memcpy(&sin.sin_addr, bin + 4, 4);
+		socklen_t cp = (*plen < (socklen_t)sizeof(sin)) ? *plen : (socklen_t)sizeof(sin);
+		if (cp > 0) memcpy(sa, &sin, (size_t)cp);
+		*plen = (socklen_t)sizeof(sin);
+	} else if (fam == 2u) {
+		struct sockaddr_in6 sin6;
+		memset(&sin6, 0, sizeof(sin6));
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port   = net_be16(port);
+		memcpy(&sin6.sin6_addr, bin + 4, 16);
+		socklen_t cp = (*plen < (socklen_t)sizeof(sin6)) ? *plen : (socklen_t)sizeof(sin6);
+		if (cp > 0) memcpy(sa, &sin6, (size_t)cp);
+		*plen = (socklen_t)sizeof(sin6);
+	}
 }
 
 static int64_t lookup_fd(int fd)
@@ -606,6 +730,9 @@ static long do_write_one(int fd, const void *buf, size_t len)
 	}
 	int64_t h = lookup_fd(fd);
 	if (h <= 0) return -EBADF;
+	if (g_fd_kind[fd - RUNNER_FD_BASE] == RUNNER_FD_SOCK) {
+		return (long)rbc_net_sock_sendto_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len, 0);
+	}
 	int64_t w = rbc_file_write_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len);
 	return (w < 0) ? -EIO : (long)w;
 }
@@ -619,6 +746,9 @@ static long do_read_one(int fd, void *buf, size_t len)
 	}
 	int64_t h = lookup_fd(fd);
 	if (h <= 0) return -EBADF;
+	if (g_fd_kind[fd - RUNNER_FD_BASE] == RUNNER_FD_SOCK) {
+		return (long)rbc_net_sock_recvfrom_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len, 0);
+	}
 	int64_t r = rbc_file_read_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len);
 	return (r < 0) ? -EIO : (long)r;
 }
@@ -734,14 +864,20 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			int64_t h = lookup_fd(fd);
 			if (h <= 0) return -EBADF;
 			int slot = fd - RUNNER_FD_BASE;
-			int isDir = g_fd_is_dir[slot];
+			int kind = g_fd_kind[slot];
 			g_fd_handles[slot] = 0;
 			g_fd_flags[slot]   = 0;
 			g_fd_is_dir[slot]  = 0;
+			g_fd_kind[slot]    = 0;
+			g_fd_sock_family[slot]    = 0;
+			g_fd_sock_type[slot]      = 0;
+			g_fd_sock_reuse[slot]     = 0;
+			g_fd_sock_keepalive[slot] = 0;
 			g_fd_dir_pos[slot] = 0;
 			g_fd_paths[slot][0] = '\0';
-			if (isDir) rbc_dir_close(h);
-			else       rbc_file_close(h);
+			if (kind == RUNNER_FD_SOCK)     rbc_net_close(h);
+			else if (kind == RUNNER_FD_DIR) rbc_dir_close(h);
+			else                            rbc_file_close(h);
 			return 0;
 		}
 
@@ -903,6 +1039,13 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 				int64_t h = lookup_fd(dirfd);
 				if (h <= 0) return -EBADF;
 				int slot = dirfd - RUNNER_FD_BASE;
+				if (g_fd_kind[slot] == RUNNER_FD_SOCK) {
+					memset(stx, 0, sizeof(*stx));
+					stx->stx_mask    = 0x7ffu;
+					stx->stx_blksize = 4096u;
+					stx->stx_mode    = S_IFSOCK | 0666u;
+					return 0;
+				}
 				if (g_fd_is_dir[slot]) {
 					size_t pl = cstr_len(g_fd_paths[slot]);
 					if (pl == 0 || rbc_file_stat_mem((int64_t)(uintptr_t)g_fd_paths[slot], (int64_t)pl, (int64_t)(uintptr_t)raw) < 0) {
@@ -962,6 +1105,19 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			if (fd >= 0 && fd < RUNNER_FD_BASE && (req == TIOCGWINSZ || req == TCGETS)) {
 				return rbc_console_is_tty(fd) ? 0 : -ENOTTY;
 			}
+			if (req == FIONBIO && fd >= RUNNER_FD_BASE && fd < RUNNER_FD_BASE + RUNNER_MAX_FDS) {
+				int slot = fd - RUNNER_FD_BASE;
+				if (g_fd_handles[slot] > 0 && g_fd_kind[slot] == RUNNER_FD_SOCK) {
+					const int *pval = (const int *)(uintptr_t)a3;
+					int en = (pval && *pval != 0) ? 1 : 0;
+					int64_t rc = rbc_net_sock_opt(g_fd_handles[slot], 1, en);
+					if (rc == 0) {
+						if (en) g_fd_flags[slot] |= O_NONBLOCK;
+						else    g_fd_flags[slot] &= ~O_NONBLOCK;
+					}
+					return (long)rc;
+				}
+			}
 			return -ENOTTY;
 		}
 
@@ -975,7 +1131,454 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 				}
 				return (fd == 0) ? O_RDONLY : O_WRONLY;
 			}
+			if (cmd == F_SETFL && fd >= RUNNER_FD_BASE && fd < RUNNER_FD_BASE + RUNNER_MAX_FDS) {
+				int slot = fd - RUNNER_FD_BASE;
+				int next = (int)a3;
+				if (g_fd_handles[slot] > 0 && g_fd_kind[slot] == RUNNER_FD_SOCK) {
+					int64_t rc = rbc_net_sock_opt(g_fd_handles[slot], 1, (next & O_NONBLOCK) ? 1 : 0);
+					if (rc < 0) return (long)rc;
+				}
+				g_fd_flags[slot] = next;
+				return 0;
+			}
 			return 0;
+		}
+
+		case SYS_socket: {
+			int domain = (int)a1;
+			int type   = (int)a2;
+			int baseType = type & 0xFF;
+			int64_t rFam = (domain == AF_INET) ? 1 : ((domain == AF_INET6) ? 2 : 0);
+			int64_t rTyp = (baseType == SOCK_STREAM) ? 1 : ((baseType == SOCK_DGRAM) ? 2 : 0);
+			if (rFam == 0) return -EAFNOSUPPORT;
+			if (rTyp == 0) return -ESOCKTNOSUPPORT;
+			int64_t sh = rbc_net_sock_create(rFam, rTyp);
+			if (sh < 0) return (long)sh;
+			int flags = O_RDWR | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+			if (type & SOCK_NONBLOCK) {
+				int64_t nbRc = rbc_net_sock_opt(sh, 1, 1);
+				if (nbRc < 0) { rbc_net_close(sh); return (long)nbRc; }
+			}
+			int fd = alloc_fd_kind(sh, flags, RUNNER_FD_SOCK, NULL);
+			if (fd < 0) { rbc_net_close(sh); return fd; }
+			int slot = fd - RUNNER_FD_BASE;
+			g_fd_sock_family[slot] = domain;
+			g_fd_sock_type[slot]   = baseType;
+			return fd;
+		}
+
+		case SYS_bind: {
+			int fd = (int)a1;
+			const struct sockaddr *sa = (const struct sockaddr *)(uintptr_t)a2;
+			socklen_t len = (socklen_t)a3;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			int conv = sockaddr_posix_to_bin20(sa, len, bin);
+			if (conv < 0) return conv;
+			return (long)rbc_net_sock_bind_mem(h, (int64_t)(uintptr_t)bin);
+		}
+
+		case SYS_listen: {
+			int fd = (int)a1;
+			int backlog = (int)a2;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			return (long)rbc_net_sock_listen(h, (int64_t)backlog);
+		}
+
+		case SYS_accept:
+		case SYS_accept4: {
+			int fd = (int)a1;
+			struct sockaddr *sa = (struct sockaddr *)(uintptr_t)a2;
+			socklen_t *plen = (socklen_t *)(uintptr_t)a3;
+			int a4flags = (n == SYS_accept4) ? (int)a4 : 0;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			int slot = fd - RUNNER_FD_BASE;
+			if (g_fd_kind[slot] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t peerBin[20];
+			memset(peerBin, 0, sizeof(peerBin));
+			int64_t ch = rbc_net_sock_accept_mem(h, (sa && plen) ? (int64_t)(uintptr_t)peerBin : 0);
+			if (ch < 0) return (long)ch;
+			if (sa && plen) sockaddr_bin20_to_posix(peerBin, sa, plen);
+			int cflags = O_RDWR | ((a4flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+			if (a4flags & SOCK_NONBLOCK) (void)rbc_net_sock_opt(ch, 1, 1);
+			int cfd = alloc_fd_kind(ch, cflags, RUNNER_FD_SOCK, NULL);
+			if (cfd < 0) { rbc_net_close(ch); return cfd; }
+			int cslot = cfd - RUNNER_FD_BASE;
+			g_fd_sock_family[cslot] = g_fd_sock_family[slot];
+			g_fd_sock_type[cslot]   = g_fd_sock_type[slot];
+			return cfd;
+		}
+
+		case SYS_connect: {
+			int fd = (int)a1;
+			const struct sockaddr *sa = (const struct sockaddr *)(uintptr_t)a2;
+			socklen_t len = (socklen_t)a3;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			int conv = sockaddr_posix_to_bin20(sa, len, bin);
+			if (conv < 0) return conv;
+			return (long)rbc_net_sock_connect_mem(h, (int64_t)(uintptr_t)bin);
+		}
+
+		case SYS_getsockname:
+		case SYS_getpeername: {
+			int fd = (int)a1;
+			struct sockaddr *sa = (struct sockaddr *)(uintptr_t)a2;
+			socklen_t *plen = (socklen_t *)(uintptr_t)a3;
+			if (!sa || !plen) return -EFAULT;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			memset(bin, 0, sizeof(bin));
+			int64_t rc = rbc_net_sock_addr_mem(h, (n == SYS_getpeername) ? 1 : 0, (int64_t)(uintptr_t)bin);
+			if (rc < 0) return (long)rc;
+			sockaddr_bin20_to_posix(bin, sa, plen);
+			return 0;
+		}
+
+		case SYS_sendto: {
+			int fd = (int)a1;
+			const void *buf = (const void *)(uintptr_t)a2;
+			size_t len = (size_t)a3;
+			const struct sockaddr *dst = (const struct sockaddr *)(uintptr_t)a5;
+			socklen_t dlen = (socklen_t)a6;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			int64_t dstPtr = 0;
+			if (dst && dlen > 0) {
+				int conv = sockaddr_posix_to_bin20(dst, dlen, bin);
+				if (conv < 0) return conv;
+				dstPtr = (int64_t)(uintptr_t)bin;
+			}
+			return (long)rbc_net_sock_sendto_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len, dstPtr);
+		}
+
+		case SYS_recvfrom: {
+			int fd = (int)a1;
+			void *buf = (void *)(uintptr_t)a2;
+			size_t len = (size_t)a3;
+			struct sockaddr *src = (struct sockaddr *)(uintptr_t)a5;
+			socklen_t *slen = (socklen_t *)(uintptr_t)a6;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			memset(bin, 0, sizeof(bin));
+			int64_t got = rbc_net_sock_recvfrom_mem(
+				h, (int64_t)(uintptr_t)buf, (int64_t)len,
+				(src && slen) ? (int64_t)(uintptr_t)bin : 0);
+			if (got >= 0 && src && slen) {
+				sockaddr_bin20_to_posix(bin, src, slen);
+			}
+			return (long)got;
+		}
+
+		case SYS_sendmsg: {
+			int fd = (int)a1;
+			const struct msghdr *msg = (const struct msghdr *)(uintptr_t)a2;
+			if (!msg) return -EFAULT;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			int64_t dstPtr = 0;
+			if (msg->msg_name && msg->msg_namelen > 0) {
+				int conv = sockaddr_posix_to_bin20((const struct sockaddr *)msg->msg_name, msg->msg_namelen, bin);
+				if (conv < 0) return conv;
+				dstPtr = (int64_t)(uintptr_t)bin;
+			}
+			long total = 0;
+			for (size_t i = 0; i < (size_t)msg->msg_iovlen; ++i) {
+				if (msg->msg_iov[i].iov_len == 0) continue;
+				int64_t s = rbc_net_sock_sendto_mem(h, (int64_t)(uintptr_t)msg->msg_iov[i].iov_base,
+				                                    (int64_t)msg->msg_iov[i].iov_len, dstPtr);
+				if (s < 0) return (total > 0) ? total : (long)s;
+				total += (long)s;
+				if ((size_t)s < msg->msg_iov[i].iov_len) break;
+			}
+			return total;
+		}
+
+		case SYS_recvmsg: {
+			int fd = (int)a1;
+			struct msghdr *msg = (struct msghdr *)(uintptr_t)a2;
+			if (!msg) return -EFAULT;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			uint8_t bin[20];
+			memset(bin, 0, sizeof(bin));
+			msg->msg_flags = 0;
+			long total = 0;
+			for (size_t i = 0; i < (size_t)msg->msg_iovlen; ++i) {
+				if (msg->msg_iov[i].iov_len == 0) continue;
+				int64_t srcPtr = (i == 0 && msg->msg_name && msg->msg_namelen > 0) ? (int64_t)(uintptr_t)bin : 0;
+				int64_t r = rbc_net_sock_recvfrom_mem(h, (int64_t)(uintptr_t)msg->msg_iov[i].iov_base,
+				                                      (int64_t)msg->msg_iov[i].iov_len, srcPtr);
+				if (r < 0) return (total > 0) ? total : (long)r;
+				if (srcPtr != 0) {
+					sockaddr_bin20_to_posix(bin, (struct sockaddr *)msg->msg_name, &msg->msg_namelen);
+				}
+				total += (long)r;
+				if ((size_t)r < msg->msg_iov[i].iov_len) break;
+			}
+			return total;
+		}
+
+		case SYS_shutdown: {
+			int fd = (int)a1;
+			int how = (int)a2;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			if (g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			return rbc_net_shutdown(h, (int64_t)how) ? 0 : -ENOTCONN;
+		}
+
+		case SYS_setsockopt: {
+			int fd = (int)a1;
+			int level = (int)a2;
+			int optname = (int)a3;
+			const void *optval = (const void *)(uintptr_t)a4;
+			socklen_t optlen = (socklen_t)a5;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			int slot = fd - RUNNER_FD_BASE;
+			if (g_fd_kind[slot] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			if (level == SOL_SOCKET) {
+				if (optname == SO_REUSEADDR || optname == SO_REUSEPORT) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					int64_t rc = rbc_net_sock_opt(h, 2, v ? 1 : 0);
+					if (rc == 0) g_fd_sock_reuse[slot] = v ? 1 : 0;
+					return (long)rc;
+				}
+				if (optname == SO_KEEPALIVE) {
+					int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+					int64_t rc = rbc_net_sock_opt(h, 4, v ? 1 : 0);
+					if (rc == 0) g_fd_sock_keepalive[slot] = v ? 1 : 0;
+					return (long)rc;
+				}
+				if (optname == 20 /* SO_RCVTIMEO_OLD */ || optname == 66 /* SO_RCVTIMEO_NEW */ ||
+				    optname == 21 /* SO_SNDTIMEO_OLD */ || optname == 67 /* SO_SNDTIMEO_NEW */) {
+					if (!optval || optlen < (socklen_t)sizeof(struct timeval)) return -EINVAL;
+					const struct timeval *tv = (const struct timeval *)optval;
+					int64_t ms = (int64_t)tv->tv_sec * 1000LL + (int64_t)(tv->tv_usec + 999LL) / 1000LL;
+					if (ms < 0) ms = 0;
+					int optId = (optname == 20 || optname == 66) ? 5 : 6;
+					return (long)rbc_net_sock_opt(h, optId, ms);
+				}
+				if (optname == SO_SNDBUF || optname == SO_RCVBUF || optname == SO_LINGER) {
+					return 0;
+				}
+				return -ENOPROTOOPT;
+			}
+			if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+				int v = (optval && optlen >= (socklen_t)sizeof(int)) ? *(const int *)optval : 1;
+				return (long)rbc_net_sock_opt(h, 3, v ? 1 : 0);
+			}
+			if (level == IPPROTO_IPV6) {
+				return 0;
+			}
+			return -ENOPROTOOPT;
+		}
+
+		case SYS_getsockopt: {
+			int fd = (int)a1;
+			int level = (int)a2;
+			int optname = (int)a3;
+			void *optval = (void *)(uintptr_t)a4;
+			socklen_t *optlen = (socklen_t *)(uintptr_t)a5;
+			if (!optval || !optlen || *optlen < (socklen_t)sizeof(int)) return -EINVAL;
+			int64_t h = lookup_fd(fd);
+			if (h <= 0) return -EBADF;
+			int slot = fd - RUNNER_FD_BASE;
+			if (g_fd_kind[slot] != RUNNER_FD_SOCK) return -ENOTSOCK;
+			if (level == SOL_SOCKET) {
+				int outVal = 0;
+				if (optname == SO_ERROR) {
+					int64_t rc = rbc_net_sock_opt(h, 7, 0);
+					if (rc < 0) return (long)rc;
+					outVal = (int)rc;
+				} else if (optname == SO_TYPE) {
+					outVal = g_fd_sock_type[slot];
+				} else if (optname == SO_DOMAIN) {
+					outVal = g_fd_sock_family[slot];
+				} else if (optname == SO_REUSEADDR || optname == SO_REUSEPORT) {
+					outVal = g_fd_sock_reuse[slot];
+				} else if (optname == SO_KEEPALIVE) {
+					outVal = g_fd_sock_keepalive[slot];
+				} else {
+					return -ENOPROTOOPT;
+				}
+				memcpy(optval, &outVal, sizeof(int));
+				*optlen = (socklen_t)sizeof(int);
+				return 0;
+			}
+			return -ENOPROTOOPT;
+		}
+
+		case SYS_ppoll: {
+			struct pollfd *fds = (struct pollfd *)(uintptr_t)a1;
+			nfds_t nfds = (nfds_t)a2;
+			const struct { int64_t tv_sec; int64_t tv_nsec; } *tmo = (const void *)(uintptr_t)a3;
+			if (nfds > 4096u) return -EINVAL;
+			if (nfds > 0 && !fds) return -EFAULT;
+			int64_t timeoutMs = -1LL;
+			if (tmo) {
+				timeoutMs = tmo->tv_sec * 1000LL + (tmo->tv_nsec + 999999LL) / 1000000LL;
+				if (timeoutMs < 0) timeoutMs = 0;
+			}
+			if (nfds == 0) {
+				if (timeoutMs > 0) rbc_sys_sleep_ms(timeoutMs);
+				return 0;
+			}
+			struct rbc_poll_entry_bin {
+				int64_t  handle;
+				uint16_t events;
+				uint16_t revents;
+				uint32_t pad;
+			};
+			struct rbc_poll_entry_bin stackEnt[64];
+			int stackMap[64];
+			struct rbc_poll_entry_bin *ents = stackEnt;
+			int *idxMap = stackMap;
+			if (nfds > 64u) {
+				ents = (struct rbc_poll_entry_bin *)calloc(nfds, sizeof(*ents));
+				idxMap = (int *)calloc(nfds, sizeof(int));
+				if (!ents || !idxMap) { free(ents); free(idxMap); return -ENOMEM; }
+			}
+			nfds_t sockCount = 0;
+			long nonSockReady = 0;
+			for (nfds_t i = 0; i < nfds; ++i) {
+				fds[i].revents = 0;
+				if (fds[i].fd < 0) continue;
+				if (fds[i].fd < RUNNER_FD_BASE ||
+				    (fds[i].fd >= RUNNER_PIPE_FD_BASE && fds[i].fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2)) {
+					short rev = fds[i].events & (POLLIN | POLLOUT);
+					fds[i].revents = rev;
+					if (rev) ++nonSockReady;
+					continue;
+				}
+				int64_t h = lookup_fd(fds[i].fd);
+				if (h <= 0) {
+					fds[i].revents = POLLNVAL;
+					++nonSockReady;
+					continue;
+				}
+				int slot = fds[i].fd - RUNNER_FD_BASE;
+				if (g_fd_kind[slot] != RUNNER_FD_SOCK) {
+					short rev = fds[i].events & (POLLIN | POLLOUT);
+					fds[i].revents = rev;
+					if (rev) ++nonSockReady;
+					continue;
+				}
+				uint16_t rEv = 0;
+				if (fds[i].events & (POLLIN | POLLRDNORM))  rEv |= 0x0001u;
+				if (fds[i].events & (POLLOUT | POLLWRNORM)) rEv |= 0x0002u;
+				ents[sockCount].handle  = h;
+				ents[sockCount].events  = rEv;
+				ents[sockCount].revents = 0;
+				ents[sockCount].pad     = 0;
+				idxMap[sockCount]       = (int)i;
+				++sockCount;
+			}
+			long ready = nonSockReady;
+			if (sockCount > 0) {
+				int64_t effectiveTmo = (nonSockReady > 0) ? 0 : timeoutMs;
+				int64_t rc = rbc_net_sock_poll_mem((int64_t)(uintptr_t)ents, (int64_t)sockCount, effectiveTmo);
+				if (rc < 0) {
+					if (nfds > 64u) { free(ents); free(idxMap); }
+					return (long)rc;
+				}
+				for (nfds_t k = 0; k < sockCount; ++k) {
+					short rev = 0;
+					uint16_t rr = ents[k].revents;
+					if (rr & 0x0001u) rev |= POLLIN;
+					if (rr & 0x0002u) rev |= POLLOUT;
+					if (rr & 0x0004u) rev |= POLLERR;
+					if (rr & 0x0008u) rev |= POLLHUP;
+					fds[idxMap[k]].revents = rev;
+					if (rev) ++ready;
+				}
+			} else if (nonSockReady == 0 && timeoutMs > 0) {
+				rbc_sys_sleep_ms(timeoutMs);
+			}
+			if (nfds > 64u) { free(ents); free(idxMap); }
+			return ready;
+		}
+
+		case SYS_pselect6: {
+			int nfds = (int)a1;
+			fd_set *rfds = (fd_set *)(uintptr_t)a2;
+			fd_set *wfds = (fd_set *)(uintptr_t)a3;
+			fd_set *efds = (fd_set *)(uintptr_t)a4;
+			const struct { int64_t tv_sec; int64_t tv_nsec; } *tmo = (const void *)(uintptr_t)a5;
+			if (nfds < 0 || nfds > FD_SETSIZE) return -EINVAL;
+
+			int64_t timeoutMs = -1LL;
+			if (tmo) {
+				timeoutMs = tmo->tv_sec * 1000LL + (tmo->tv_nsec + 999999LL) / 1000000LL;
+				if (timeoutMs < 0) timeoutMs = 0;
+			}
+			struct pollfd stackPfds[128];
+			struct pollfd *pfds = stackPfds;
+			int maxCnt = (nfds > 0) ? nfds : 1;
+			if (maxCnt > 128) {
+				pfds = (struct pollfd *)calloc((size_t)maxCnt, sizeof(struct pollfd));
+				if (!pfds) return -ENOMEM;
+			}
+			int pcnt = 0;
+			for (int fd = 0; fd < nfds; ++fd) {
+				short ev = 0;
+				if (rfds && FD_ISSET(fd, rfds)) ev |= POLLIN;
+				if (wfds && FD_ISSET(fd, wfds)) ev |= POLLOUT;
+				if (efds && FD_ISSET(fd, efds)) ev |= POLLPRI;
+				if (ev != 0) {
+					pfds[pcnt].fd = fd;
+					pfds[pcnt].events = ev;
+					pfds[pcnt].revents = 0;
+					++pcnt;
+				}
+			}
+			if (rfds) FD_ZERO(rfds);
+			if (wfds) FD_ZERO(wfds);
+			if (efds) FD_ZERO(efds);
+			if (pcnt == 0) {
+				if (maxCnt > 128) free(pfds);
+				if (timeoutMs > 0) rbc_sys_sleep_ms(timeoutMs);
+				return 0;
+			}
+			struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+			if (tmo) { ts.tv_sec = tmo->tv_sec; ts.tv_nsec = tmo->tv_nsec; }
+			long rc = __runner_syscall(SYS_ppoll, (long)(uintptr_t)pfds, (long)pcnt,
+			                           tmo ? (long)(uintptr_t)&ts : 0, 0, 0, 0);
+			if (rc < 0) {
+				if (maxCnt > 128) free(pfds);
+				return rc;
+			}
+			int totalBits = 0;
+			for (int i = 0; i < pcnt; ++i) {
+				int fd = pfds[i].fd;
+				short rev = pfds[i].revents;
+				if (rev & POLLNVAL) {
+					if (maxCnt > 128) free(pfds);
+					return -EBADF;
+				}
+				if (rfds && (rev & (POLLIN | POLLERR | POLLHUP))) { FD_SET(fd, rfds); ++totalBits; }
+				if (wfds && (rev & (POLLOUT | POLLERR | POLLHUP))) { FD_SET(fd, wfds); ++totalBits; }
+				if (efds && (rev & (POLLERR | POLLPRI))) { FD_SET(fd, efds); ++totalBits; }
+			}
+			if (maxCnt > 128) free(pfds);
+			return totalBits;
 		}
 
 		case SYS_brk:
@@ -1217,4 +1820,220 @@ int gethostname(char *name, size_t len)
 	memcpy(name, host, n);
 	name[n] = '\0';
 	return 0;
+}
+
+static int parse_service_port(const char *serv, int flags, uint16_t *outPort)
+{
+	if (!serv || !*serv) { *outPort = 0; return 0; }
+	int allDigits = 1;
+	unsigned long pval = 0;
+	for (const char *p = serv; *p; ++p) {
+		if (*p < '0' || *p > '9') { allDigits = 0; break; }
+		pval = pval * 10ul + (unsigned long)(*p - '0');
+		if (pval > 65535ul) return EAI_SERVICE;
+	}
+	if (allDigits) { *outPort = (uint16_t)pval; return 0; }
+	if (flags & AI_NUMERICSERV) return EAI_NONAME;
+	if (strcmp(serv, "http") == 0)        { *outPort = 80;  return 0; }
+	if (strcmp(serv, "https") == 0)       { *outPort = 443; return 0; }
+	if (strcmp(serv, "ftp") == 0)         { *outPort = 21;  return 0; }
+	if (strcmp(serv, "ssh") == 0)         { *outPort = 22;  return 0; }
+	if (strcmp(serv, "telnet") == 0)      { *outPort = 23;  return 0; }
+	if (strcmp(serv, "smtp") == 0)        { *outPort = 25;  return 0; }
+	if (strcmp(serv, "domain") == 0)      { *outPort = 53;  return 0; }
+	if (strcmp(serv, "pop3") == 0)        { *outPort = 110; return 0; }
+	if (strcmp(serv, "imap") == 0)        { *outPort = 143; return 0; }
+	if (strcmp(serv, "ldap") == 0)        { *outPort = 389; return 0; }
+	return EAI_SERVICE;
+}
+
+static struct addrinfo *alloc_ai_node(
+	const uint8_t bin20[20],
+	uint16_t port,
+	int socktype,
+	int protocol,
+	const char *canonName)
+{
+	uint16_t fam = 0;
+	memcpy(&fam, bin20, 2);
+	int af = (fam == 2u) ? AF_INET6 : AF_INET;
+	socklen_t addrLen = (af == AF_INET6) ? (socklen_t)sizeof(struct sockaddr_in6) : (socklen_t)sizeof(struct sockaddr_in);
+
+	struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(struct addrinfo));
+	struct sockaddr *sa = (struct sockaddr *)calloc(1, (size_t)addrLen);
+	if (!ai || !sa) { free(ai); free(sa); return NULL; }
+
+	uint8_t tmp[20];
+	memcpy(tmp, bin20, 20);
+	memcpy(tmp + 2, &port, 2);
+	socklen_t outLen = addrLen;
+	sockaddr_bin20_to_posix(tmp, sa, &outLen);
+
+	ai->ai_family   = af;
+	ai->ai_socktype = socktype ? socktype : SOCK_STREAM;
+	ai->ai_protocol = protocol ? protocol : ((ai->ai_socktype == SOCK_DGRAM) ? IPPROTO_UDP : IPPROTO_TCP);
+	ai->ai_addrlen  = addrLen;
+	ai->ai_addr     = sa;
+	if (canonName && *canonName) {
+		size_t clen = cstr_len(canonName);
+		ai->ai_canonname = (char *)malloc(clen + 1);
+		if (ai->ai_canonname) memcpy(ai->ai_canonname, canonName, clen + 1);
+	}
+	return ai;
+}
+
+__attribute__((visibility("default")))
+void freeaddrinfo(struct addrinfo *res)
+{
+	while (res) {
+		struct addrinfo *next = res->ai_next;
+		free(res->ai_addr);
+		free(res->ai_canonname);
+		free(res);
+		res = next;
+	}
+}
+
+__attribute__((visibility("default")))
+int getaddrinfo(const char *restrict node, const char *restrict serv, const struct addrinfo *restrict hints, struct addrinfo **restrict res)
+{
+	if (!res) return EAI_FAIL;
+	*res = NULL;
+	if (!node && !serv) return EAI_NONAME;
+
+	int flags    = hints ? hints->ai_flags    : 0;
+	int family   = hints ? hints->ai_family   : AF_UNSPEC;
+	int socktype = hints ? hints->ai_socktype : 0;
+	int protocol = hints ? hints->ai_protocol : 0;
+
+	if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) return EAI_FAMILY;
+	if (socktype != 0 && socktype != SOCK_STREAM && socktype != SOCK_DGRAM) return EAI_SOCKTYPE;
+
+	uint16_t port = 0;
+	int svcErr = parse_service_port(serv, flags, &port);
+	if (svcErr != 0) return svcErr;
+
+	uint8_t bins[32 * 20];
+	int count = 0;
+
+	if (!node || !*node) {
+		int passive = (flags & AI_PASSIVE) != 0;
+		if (family == AF_UNSPEC || family == AF_INET) {
+			uint8_t *b = bins + (size_t)count * 20u;
+			memset(b, 0, 20);
+			uint16_t f = 1u;
+			memcpy(b, &f, 2);
+			if (!passive) { b[4] = 127; b[5] = 0; b[6] = 0; b[7] = 1; }
+			++count;
+		}
+		if (family == AF_UNSPEC || family == AF_INET6) {
+			uint8_t *b = bins + (size_t)count * 20u;
+			memset(b, 0, 20);
+			uint16_t f = 2u;
+			memcpy(b, &f, 2);
+			if (!passive) b[19] = 1;
+			++count;
+		}
+	} else {
+		struct in_addr a4;
+		struct in6_addr a6;
+		if (inet_pton(AF_INET, node, &a4) == 1) {
+			if (family == AF_INET6) return EAI_NONAME;
+			memset(bins, 0, 20);
+			uint16_t f = 1u;
+			memcpy(bins, &f, 2);
+			memcpy(bins + 4, &a4, 4);
+			count = 1;
+		} else if (inet_pton(AF_INET6, node, &a6) == 1) {
+			if (family == AF_INET) return EAI_NONAME;
+			memset(bins, 0, 20);
+			uint16_t f = 2u;
+			memcpy(bins, &f, 2);
+			memcpy(bins + 4, &a6, 16);
+			count = 1;
+		} else {
+			if (flags & AI_NUMERICHOST) return EAI_NONAME;
+			int64_t rFam = (family == AF_INET) ? 1 : ((family == AF_INET6) ? 2 : 0);
+			int64_t rc = rbc_net_dns_resolve_mem(
+				(int64_t)(uintptr_t)node, (int64_t)cstr_len(node),
+				rFam, (int64_t)(uintptr_t)bins, 32);
+			if (rc < 0) {
+				errno = (int)(-rc);
+				return (rc == -EACCES) ? EAI_SYSTEM : EAI_NONAME;
+			}
+			if (rc == 0) return EAI_NONAME;
+			count = (int)rc;
+		}
+	}
+
+	struct addrinfo *head = NULL, *tail = NULL;
+	for (int i = 0; i < count; ++i) {
+		const char *canon = (i == 0 && (flags & AI_CANONNAME) && node) ? node : NULL;
+		struct addrinfo *nNode = alloc_ai_node(bins + (size_t)i * 20u, port, socktype, protocol, canon);
+		if (!nNode) { freeaddrinfo(head); return EAI_MEMORY; }
+		if (!head) head = nNode;
+		else       tail->ai_next = nNode;
+		tail = nNode;
+	}
+	*res = head;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+int getnameinfo(
+	const struct sockaddr *restrict sa, socklen_t salen,
+	char *restrict host, socklen_t hostlen,
+	char *restrict serv, socklen_t servlen,
+	int flags)
+{
+	(void)flags;
+	if (!sa) return EAI_FAIL;
+	uint16_t port = 0;
+	if (sa->sa_family == AF_INET) {
+		if (salen < (socklen_t)sizeof(struct sockaddr_in)) return EAI_FAMILY;
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+		port = net_be16(sin->sin_port);
+		if (host && hostlen > 0) {
+			if (!inet_ntop(AF_INET, &sin->sin_addr, host, hostlen)) return EAI_OVERFLOW;
+		}
+	} else if (sa->sa_family == AF_INET6) {
+		if (salen < (socklen_t)sizeof(struct sockaddr_in6)) return EAI_FAMILY;
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+		port = net_be16(sin6->sin6_port);
+		if (host && hostlen > 0) {
+			if (!inet_ntop(AF_INET6, &sin6->sin6_addr, host, hostlen)) return EAI_OVERFLOW;
+		}
+	} else {
+		return EAI_FAMILY;
+	}
+	if (serv && servlen > 0) {
+		int w = snprintf(serv, (size_t)servlen, "%u", (unsigned)port);
+		if (w < 0 || (socklen_t)w >= servlen) return EAI_OVERFLOW;
+	}
+	return 0;
+}
+
+__attribute__((visibility("default")))
+struct hostent *gethostbyname(const char *name)
+{
+	static struct hostent he;
+	static char nameBuf[256];
+	static uint8_t addrBuf[4];
+	static char *addrList[2] = { (char *)addrBuf, NULL };
+	static char *aliasList[1] = { NULL };
+	if (!name || !*name) { h_errno = HOST_NOT_FOUND; return NULL; }
+	uint8_t bin[20];
+	int64_t rc = rbc_net_dns_resolve_mem((int64_t)(uintptr_t)name, (int64_t)cstr_len(name), 1, (int64_t)(uintptr_t)bin, 1);
+	if (rc <= 0) { h_errno = HOST_NOT_FOUND; return NULL; }
+	size_t n = cstr_len(name);
+	if (n >= sizeof(nameBuf)) n = sizeof(nameBuf) - 1;
+	memcpy(nameBuf, name, n);
+	nameBuf[n] = '\0';
+	memcpy(addrBuf, bin + 4, 4);
+	he.h_name      = nameBuf;
+	he.h_aliases   = aliasList;
+	he.h_addrtype  = AF_INET;
+	he.h_length    = 4;
+	he.h_addr_list = addrList;
+	return &he;
 }
