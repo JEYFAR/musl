@@ -30,6 +30,10 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <termios.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <dlfcn.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <time.h>
@@ -58,6 +62,57 @@ extern int64_t rbc_console_is_tty(int64_t stream);
 
 __attribute__((import_module("Console"), import_name("flush")))
 extern int64_t rbc_console_flush(void);
+
+__attribute__((import_module("Console"), import_name("setRawMode")))
+extern int64_t rbc_console_set_raw_mode(int64_t enabled);
+
+__attribute__((import_module("Console"), import_name("isRawMode")))
+extern int64_t rbc_console_is_raw_mode(void);
+
+__attribute__((import_module("Console"), import_name("setEcho")))
+extern int64_t rbc_console_set_echo(int64_t enabled);
+
+__attribute__((import_module("Console"), import_name("width")))
+extern int64_t rbc_console_width(void);
+
+__attribute__((import_module("Console"), import_name("height")))
+extern int64_t rbc_console_height(void);
+
+__attribute__((import_module("Dl"), import_name("openMem")))
+extern int64_t rbc_dl_open_mem(int64_t pathPtr, int64_t pathLen, int64_t flags);
+
+__attribute__((import_module("Dl"), import_name("symMem")))
+extern int64_t rbc_dl_sym_mem(int64_t handle, int64_t symPtr, int64_t symLen);
+
+__attribute__((import_module("Dl"), import_name("close")))
+extern int64_t rbc_dl_close(int64_t handle);
+
+__attribute__((import_module("Vty"), import_name("vtyCreate")))
+extern int64_t rbc_vty_create(int64_t cols, int64_t rows);
+
+__attribute__((import_module("Vty"), import_name("vtyClose")))
+extern int64_t rbc_vty_close(int64_t handle);
+
+__attribute__((import_module("Vty"), import_name("vtyWriteIn")))
+extern int64_t rbc_vty_write_in(int64_t handle, int64_t ptr, int64_t len);
+
+__attribute__((import_module("Vty"), import_name("vtyReadOut")))
+extern int64_t rbc_vty_read_out(int64_t handle, int64_t ptr, int64_t cap);
+
+__attribute__((import_module("Vty"), import_name("vtyCloseInput")))
+extern int64_t rbc_vty_close_input(int64_t handle);
+
+__attribute__((import_module("Vty"), import_name("vtySpawnRan")))
+extern int64_t rbc_vty_spawn_ran(int64_t vtyHandle, int64_t pathPtr, int64_t pathLen, int64_t argsPtr, int64_t argsLen, int64_t cwdPtr, int64_t cwdLen);
+
+__attribute__((import_module("Vty"), import_name("vtyProcPoll")))
+extern int64_t rbc_vty_proc_poll(int64_t procHandle);
+
+__attribute__((import_module("Vty"), import_name("vtyProcWait")))
+extern int64_t rbc_vty_proc_wait(int64_t procHandle, int64_t timeoutMs);
+
+__attribute__((import_module("Vty"), import_name("vtyProcKill")))
+extern int64_t rbc_vty_proc_kill(int64_t procHandle);
 
 __attribute__((import_module("System"), import_name("pid")))
 extern int64_t rbc_sys_pid(void);
@@ -440,13 +495,16 @@ int faccessat(int fd, const char *filename, int amode, int flag)
  * ============================================================================ */
 #define RUNNER_MAX_FDS 256
 #define RUNNER_FD_BASE 3
-#define RUNNER_FD_FILE  0
-#define RUNNER_FD_DIR   1
-#define RUNNER_FD_SOCK  2
-#define RUNNER_FD_EPOLL 3
+#define RUNNER_FD_FILE     0
+#define RUNNER_FD_DIR      1
+#define RUNNER_FD_SOCK     2
+#define RUNNER_FD_EPOLL    3
+#define RUNNER_FD_VTY_PIPE 4
 
-#define RUNNER_MAX_EPOLLS   16
-#define RUNNER_MAX_EP_ITEMS 128
+#define RUNNER_MAX_EPOLLS    16
+#define RUNNER_MAX_EP_ITEMS  128
+#define RUNNER_MAX_VTY_PIPES 32
+#define RUNNER_MAX_CHILDREN  32
 
 struct runner_epoll_item {
 	int      used;
@@ -472,12 +530,111 @@ static int     g_fd_sock_keepalive[RUNNER_MAX_FDS];
 static int64_t g_fd_dir_pos[RUNNER_MAX_FDS];
 static char    g_fd_paths[RUNNER_MAX_FDS][512];
 
-/* Virtual pipe fds [2000..2255] for in-process pipe() / cmUVProcessChain */
+/* Virtual pipe fds [2000..2255] with in-memory ring buffer */
 #define RUNNER_PIPE_FD_BASE 2000
 #define RUNNER_MAX_PIPES    128
-static uint8_t  g_pipe_used[RUNNER_MAX_PIPES];
+
+struct runner_pipe_buf {
+	uint8_t  used_mask;
+	uint8_t *data;
+	size_t   len;
+	size_t   cap;
+	size_t   pos;
+};
+
+struct runner_vty_pipe {
+	int     used;
+	int64_t vtyHandle;
+	int64_t procHandle;
+	int     isWrite;
+	int     reaped;
+	int     exitCode;
+};
+
+struct runner_child_proc {
+	int     used;
+	pid_t   pid;
+	int64_t procHandle;
+	int64_t vtyHandle;
+	int     outTargetFd;
+	int     openedOutFd;
+};
+
+static struct runner_pipe_buf   g_pipes[RUNNER_MAX_PIPES];
+static struct runner_vty_pipe   g_vty_pipes[RUNNER_MAX_VTY_PIPES];
+static struct runner_child_proc g_children[RUNNER_MAX_CHILDREN];
+static struct termios           g_termios_state;
+static int                      g_termios_init = 0;
+static struct winsize           g_winsize_override;
 static uint32_t g_umask_val = 0022u;
-static char    g_cwd[1024] = "/tmp";
+static char     g_cwd[1024] = "/tmp";
+
+static void ensure_termios_init(void)
+{
+	if (g_termios_init) return;
+	g_termios_init = 1;
+	memset(&g_termios_state, 0, sizeof(g_termios_state));
+	g_termios_state.c_iflag = ICRNL | IXON;
+	g_termios_state.c_oflag = OPOST | ONLCR;
+	g_termios_state.c_cflag = CS8 | CREAD | B38400;
+	g_termios_state.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN;
+	g_termios_state.c_cc[VINTR]  = 3;
+	g_termios_state.c_cc[VQUIT]  = 28;
+	g_termios_state.c_cc[VERASE] = 127;
+	g_termios_state.c_cc[VKILL]  = 21;
+	g_termios_state.c_cc[VEOF]   = 4;
+	g_termios_state.c_cc[VMIN]   = 1;
+	g_termios_state.c_cc[VTIME]  = 0;
+	g_termios_state.__c_ispeed = B38400;
+	g_termios_state.__c_ospeed = B38400;
+}
+
+static long runner_pipe_write_slot(int idx, const void *buf, size_t len, int allowIfReadOpen)
+{
+	if (idx < 0 || idx >= RUNNER_MAX_PIPES) return -EBADF;
+	struct runner_pipe_buf *p = &g_pipes[idx];
+	if ((p->used_mask & 1u) == 0u) return -EPIPE;
+	if (!allowIfReadOpen && (p->used_mask & 2u) == 0u) return -EBADF;
+	if (len == 0) return 0;
+
+	size_t unread = (p->len > p->pos) ? (p->len - p->pos) : 0u;
+	if (p->pos > 0 && unread > 0) {
+		memmove(p->data, p->data + p->pos, unread);
+	}
+	p->pos = 0;
+	p->len = unread;
+
+	if (p->len + len > p->cap) {
+		size_t newCap = p->cap ? p->cap * 2u : 4096u;
+		while (newCap < p->len + len) newCap *= 2u;
+		uint8_t *nd = (uint8_t *)realloc(p->data, newCap);
+		if (!nd) return -ENOMEM;
+		p->data = nd;
+		p->cap  = newCap;
+	}
+	memcpy(p->data + p->len, buf, len);
+	p->len += len;
+	return (long)len;
+}
+
+static long runner_pipe_read_slot(int idx, void *buf, size_t len)
+{
+	if (idx < 0 || idx >= RUNNER_MAX_PIPES) return -EBADF;
+	struct runner_pipe_buf *p = &g_pipes[idx];
+	if ((p->used_mask & 1u) == 0u) return -EBADF;
+	size_t avail = (p->len > p->pos) ? (p->len - p->pos) : 0u;
+	if (avail == 0) {
+		return ((p->used_mask & 2u) == 0u) ? 0 : -EAGAIN;
+	}
+	size_t take = (len < avail) ? len : avail;
+	memcpy(buf, p->data + p->pos, take);
+	p->pos += take;
+	if (p->pos >= p->len) {
+		p->pos = 0;
+		p->len = 0;
+	}
+	return (long)take;
+}
 
 static int alloc_fd_kind(int64_t handle, int flags, int kind, const char *path)
 {
@@ -747,6 +904,11 @@ static void fill_statx_from_runner40(struct runner_statx *out, const uint8_t raw
 static long do_write_one(int fd, const void *buf, size_t len)
 {
 	if (len == 0) return 0;
+	if (fd >= RUNNER_PIPE_FD_BASE && fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2) {
+		int off = fd - RUNNER_PIPE_FD_BASE;
+		if ((off & 1) == 0) return -EBADF;
+		return runner_pipe_write_slot(off / 2, buf, len, 0);
+	}
 	if (fd == 1) {
 		int64_t w = rbc_console_write_mem((int64_t)(uintptr_t)buf, (int64_t)len);
 		return (w < 0) ? -EIO : (long)w;
@@ -757,8 +919,16 @@ static long do_write_one(int fd, const void *buf, size_t len)
 	}
 	int64_t h = lookup_fd(fd);
 	if (h <= 0) return -EBADF;
-	if (g_fd_kind[fd - RUNNER_FD_BASE] == RUNNER_FD_SOCK) {
+	int kind = g_fd_kind[fd - RUNNER_FD_BASE];
+	if (kind == RUNNER_FD_SOCK) {
 		return (long)rbc_net_sock_sendto_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len, 0);
+	}
+	if (kind == RUNNER_FD_VTY_PIPE) {
+		if (h < 1 || h > RUNNER_MAX_VTY_PIPES || !g_vty_pipes[h - 1].used || !g_vty_pipes[h - 1].isWrite) {
+			return -EBADF;
+		}
+		int64_t w = rbc_vty_write_in(g_vty_pipes[h - 1].vtyHandle, (int64_t)(uintptr_t)buf, (int64_t)len);
+		return (w < 0) ? -EIO : (long)w;
 	}
 	int64_t w = rbc_file_write_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len);
 	return (w < 0) ? -EIO : (long)w;
@@ -767,14 +937,42 @@ static long do_write_one(int fd, const void *buf, size_t len)
 static long do_read_one(int fd, void *buf, size_t len)
 {
 	if (len == 0) return 0;
+	if (fd >= RUNNER_PIPE_FD_BASE && fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2) {
+		int off = fd - RUNNER_PIPE_FD_BASE;
+		if ((off & 1) != 0) return -EBADF;
+		return runner_pipe_read_slot(off / 2, buf, len);
+	}
 	if (fd == 0) {
 		int64_t r = rbc_console_read_mem((int64_t)(uintptr_t)buf, (int64_t)len);
 		return (r < 0) ? -EIO : (long)r;
 	}
 	int64_t h = lookup_fd(fd);
 	if (h <= 0) return -EBADF;
-	if (g_fd_kind[fd - RUNNER_FD_BASE] == RUNNER_FD_SOCK) {
+	int kind = g_fd_kind[fd - RUNNER_FD_BASE];
+	if (kind == RUNNER_FD_SOCK) {
 		return (long)rbc_net_sock_recvfrom_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len, 0);
+	}
+	if (kind == RUNNER_FD_VTY_PIPE) {
+		if (h < 1 || h > RUNNER_MAX_VTY_PIPES || !g_vty_pipes[h - 1].used || g_vty_pipes[h - 1].isWrite) {
+			return -EBADF;
+		}
+		struct runner_vty_pipe *vp = &g_vty_pipes[h - 1];
+		for (;;) {
+			int64_t r = rbc_vty_read_out(vp->vtyHandle, (int64_t)(uintptr_t)buf, (int64_t)len);
+			if (r > 0) return (long)r;
+			if (r < 0) return -EIO;
+			if (vp->reaped || vp->procHandle <= 0) {
+				return 0;
+			}
+			int64_t p = rbc_vty_proc_poll(vp->procHandle);
+			if (p != 0x100000000LL) {
+				vp->reaped   = 1;
+				vp->exitCode = (int)p;
+				int64_t r2 = rbc_vty_read_out(vp->vtyHandle, (int64_t)(uintptr_t)buf, (int64_t)len);
+				return (r2 > 0) ? (long)r2 : 0;
+			}
+			rbc_sys_sleep_ms(5);
+		}
 	}
 	int64_t r = rbc_file_read_mem(h, (int64_t)(uintptr_t)buf, (int64_t)len);
 	return (r < 0) ? -EIO : (long)r;
@@ -883,8 +1081,15 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			int fd = (int)a1;
 			if (fd >= RUNNER_PIPE_FD_BASE && fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2) {
 				int idx = (fd - RUNNER_PIPE_FD_BASE) / 2;
-				int endBit = ((fd - RUNNER_PIPE_FD_BASE) & 1) ? 2 : 1;
-				g_pipe_used[idx] &= (uint8_t)~endBit;
+				uint8_t endBit = ((fd - RUNNER_PIPE_FD_BASE) & 1) ? 2u : 1u;
+				g_pipes[idx].used_mask &= (uint8_t)~endBit;
+				if (g_pipes[idx].used_mask == 0u) {
+					free(g_pipes[idx].data);
+					g_pipes[idx].data = NULL;
+					g_pipes[idx].cap  = 0;
+					g_pipes[idx].len  = 0;
+					g_pipes[idx].pos  = 0;
+				}
 				return 0;
 			}
 			if (fd >= 0 && fd < RUNNER_FD_BASE) return 0;
@@ -905,6 +1110,15 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			if (kind == RUNNER_FD_SOCK)       rbc_net_close(h);
 			else if (kind == RUNNER_FD_EPOLL) {
 				if (h >= 1 && h <= RUNNER_MAX_EPOLLS) g_epolls[h - 1].used = 0;
+			}
+			else if (kind == RUNNER_FD_VTY_PIPE) {
+				if (h >= 1 && h <= RUNNER_MAX_VTY_PIPES && g_vty_pipes[h - 1].used) {
+					struct runner_vty_pipe *vp = &g_vty_pipes[h - 1];
+					if (vp->isWrite && vp->vtyHandle > 0) rbc_vty_close_input(vp->vtyHandle);
+					if (vp->procHandle > 0 && !vp->reaped) rbc_vty_proc_wait(vp->procHandle, -1);
+					if (vp->vtyHandle > 0) rbc_vty_close(vp->vtyHandle);
+					memset(vp, 0, sizeof(*vp));
+				}
 			}
 			else if (kind == RUNNER_FD_DIR)   rbc_dir_close(h);
 			else                              rbc_file_close(h);
@@ -1132,8 +1346,69 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 		case SYS_ioctl: {
 			int fd = (int)a1;
 			unsigned long req = (unsigned long)a2;
-			if (fd >= 0 && fd < RUNNER_FD_BASE && (req == TIOCGWINSZ || req == TCGETS)) {
-				return rbc_console_is_tty(fd) ? 0 : -ENOTTY;
+			if (fd >= 0 && fd < RUNNER_FD_BASE) {
+				switch (req) {
+					case TCGETS: {
+						if (!rbc_console_is_tty(fd)) return -ENOTTY;
+						struct termios *tio = (struct termios *)(uintptr_t)a3;
+						if (!tio) return -EFAULT;
+						ensure_termios_init();
+						if (rbc_console_is_raw_mode()) g_termios_state.c_lflag &= (tcflag_t)~ICANON;
+						else                           g_termios_state.c_lflag |= (tcflag_t)ICANON;
+						memcpy(tio, &g_termios_state, sizeof(*tio));
+						return 0;
+					}
+					case TCSETS:
+					case TCSETSW:
+					case TCSETSF: {
+						if (!rbc_console_is_tty(fd)) return -ENOTTY;
+						const struct termios *tio = (const struct termios *)(uintptr_t)a3;
+						if (!tio) return -EFAULT;
+						ensure_termios_init();
+						memcpy(&g_termios_state, tio, sizeof(*tio));
+						rbc_console_set_raw_mode((g_termios_state.c_lflag & ICANON) == 0 ? 1 : 0);
+						rbc_console_set_echo((g_termios_state.c_lflag & ECHO) != 0 ? 1 : 0);
+						return 0;
+					}
+					case TIOCGWINSZ: {
+						if (!rbc_console_is_tty(fd)) return -ENOTTY;
+						struct winsize *wsz = (struct winsize *)(uintptr_t)a3;
+						if (!wsz) return -EFAULT;
+						if (g_winsize_override.ws_col > 0 && g_winsize_override.ws_row > 0) {
+							*wsz = g_winsize_override;
+						} else {
+							int64_t cols = rbc_console_width();
+							int64_t rows = rbc_console_height();
+							wsz->ws_col    = (unsigned short)(cols > 0 ? cols : 80);
+							wsz->ws_row    = (unsigned short)(rows > 0 ? rows : 24);
+							wsz->ws_xpixel = 0;
+							wsz->ws_ypixel = 0;
+						}
+						return 0;
+					}
+					case TIOCSWINSZ: {
+						if (!rbc_console_is_tty(fd)) return -ENOTTY;
+						const struct winsize *wsz = (const struct winsize *)(uintptr_t)a3;
+						if (!wsz) return -EFAULT;
+						g_winsize_override = *wsz;
+						return 0;
+					}
+					case TCFLSH:
+					case TCSBRK:
+					case TCXONC:
+					case TIOCSPGRP:
+						return rbc_console_is_tty(fd) ? 0 : -ENOTTY;
+					case TIOCGPGRP:
+					case TIOCGSID: {
+						if (!rbc_console_is_tty(fd)) return -ENOTTY;
+						pid_t *pp = (pid_t *)(uintptr_t)a3;
+						if (!pp) return -EFAULT;
+						*pp = (pid_t)rbc_sys_pid();
+						return 0;
+					}
+					default:
+						return -ENOTTY;
+				}
 			}
 			if (req == FIONBIO && fd >= RUNNER_FD_BASE && fd < RUNNER_FD_BASE + RUNNER_MAX_FDS) {
 				int slot = fd - RUNNER_FD_BASE;
@@ -1930,8 +2205,12 @@ long __runner_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 			int *fds = (int *)(uintptr_t)a1;
 			if (!fds) return -EFAULT;
 			for (int i = 0; i < RUNNER_MAX_PIPES; ++i) {
-				if (g_pipe_used[i] == 0) {
-					g_pipe_used[i] = 3;
+				if (g_pipes[i].used_mask == 0u) {
+					g_pipes[i].used_mask = 3u;
+					g_pipes[i].data      = NULL;
+					g_pipes[i].cap       = 0;
+					g_pipes[i].len       = 0;
+					g_pipes[i].pos       = 0;
 					fds[0] = RUNNER_PIPE_FD_BASE + i * 2;
 					fds[1] = RUNNER_PIPE_FD_BASE + i * 2 + 1;
 					return 0;
@@ -2373,4 +2652,544 @@ int getifaddrs(struct ifaddrs **ifap)
 	}
 	*ifap = head;
 	return 0;
+}
+
+/* ============================================================================
+ * Capa POSIX Moderna: Process Spawn / Wait / Popen / System & Dlopen/Dlsym
+ * ============================================================================ */
+#define RUNNER_FDOP_CLOSE  1
+#define RUNNER_FDOP_DUP2   2
+#define RUNNER_FDOP_OPEN   3
+#define RUNNER_FDOP_CHDIR  4
+#define RUNNER_FDOP_FCHDIR 5
+
+struct runner_fdop {
+	struct runner_fdop *next, *prev;
+	int cmd, fd, srcfd, oflag;
+	mode_t mode;
+	char path[];
+};
+
+static int runner_vfs_file_exists(const char *vp)
+{
+	if (!vp || !vp[0]) return 0;
+	uint8_t st[40];
+	size_t n = cstr_len(vp);
+	if (rbc_file_stat_mem((int64_t)(uintptr_t)vp, (int64_t)n, (int64_t)(uintptr_t)st) != 0) {
+		return 0;
+	}
+	uint32_t ftype = 0;
+	memcpy(&ftype, st + 32, 4);
+	return ftype == 1u;
+}
+
+static int runner_has_ran_suffix(const char *s)
+{
+	size_t n = cstr_len(s);
+	return (n >= 4u && strcmp(s + n - 4u, ".ran") == 0);
+}
+
+static int runner_resolve_ran_path(const char *file, int searchPath, char *out, size_t cap)
+{
+	if (!file || !file[0] || !out || cap < 16) return 0;
+	int hasSlash = (strchr(file, '/') != NULL);
+
+	if (hasSlash || !searchPath) {
+		char base[1024];
+		size_t n = resolve_vfs_path(AT_FDCWD, file, base, sizeof(base));
+		if (n == 0 || n + 5 >= cap) return 0;
+		if (runner_vfs_file_exists(base)) {
+			memcpy(out, base, n + 1);
+			return 1;
+		}
+		if (!runner_has_ran_suffix(base)) {
+			memcpy(out, base, n);
+			memcpy(out + n, ".ran", 5);
+			if (runner_vfs_file_exists(out)) return 1;
+		}
+		return 0;
+	}
+
+	static const char *const kDirs[] = { "/system/bin/", "/apps/", NULL };
+	for (int i = 0; kDirs[i] != NULL; ++i) {
+		size_t dl = cstr_len(kDirs[i]);
+		size_t fl = cstr_len(file);
+		if (dl + fl + 5 >= cap) continue;
+		memcpy(out, kDirs[i], dl);
+		memcpy(out + dl, file, fl + 1);
+		if (runner_vfs_file_exists(out)) return 1;
+		if (!runner_has_ran_suffix(out)) {
+			memcpy(out + dl + fl, ".ran", 5);
+			if (runner_vfs_file_exists(out)) return 1;
+		}
+	}
+
+	char cwdCand[1024];
+	size_t cn = resolve_vfs_path(AT_FDCWD, file, cwdCand, sizeof(cwdCand));
+	if (cn > 0 && cn + 5 < cap) {
+		if (runner_vfs_file_exists(cwdCand)) {
+			memcpy(out, cwdCand, cn + 1);
+			return 1;
+		}
+		if (!runner_has_ran_suffix(cwdCand)) {
+			memcpy(out, cwdCand, cn);
+			memcpy(out + cn, ".ran", 5);
+			if (runner_vfs_file_exists(out)) return 1;
+		}
+	}
+	return 0;
+}
+
+static void runner_write_to_fd_or_pipe(int fd, const void *buf, size_t len)
+{
+	if (fd < 0 || !buf || len == 0) return;
+	if (fd >= RUNNER_PIPE_FD_BASE && fd < RUNNER_PIPE_FD_BASE + RUNNER_MAX_PIPES * 2) {
+		int off = fd - RUNNER_PIPE_FD_BASE;
+		if ((off & 1) != 0) (void)runner_pipe_write_slot(off / 2, buf, len, 1);
+		return;
+	}
+	(void)do_write_one(fd, buf, len);
+}
+
+static void runner_drain_and_finish_child(struct runner_child_proc *ch, int exitCode)
+{
+	if (!ch) return;
+	if (ch->vtyHandle > 0) {
+		uint8_t tmp[4096];
+		for (;;) {
+			int64_t got = rbc_vty_read_out(ch->vtyHandle, (int64_t)(uintptr_t)tmp, (int64_t)sizeof(tmp));
+			if (got <= 0) break;
+			if (ch->outTargetFd >= 0) {
+				runner_write_to_fd_or_pipe(ch->outTargetFd, tmp, (size_t)got);
+			}
+		}
+		rbc_vty_close(ch->vtyHandle);
+		ch->vtyHandle = 0;
+	}
+	if (ch->openedOutFd >= RUNNER_FD_BASE) {
+		close(ch->openedOutFd);
+		ch->openedOutFd = -1;
+	}
+	(void)exitCode;
+	memset(ch, 0, sizeof(*ch));
+}
+
+static int runner_spawn_impl(
+	pid_t *pidp,
+	const char *path,
+	int searchPath,
+	const posix_spawn_file_actions_t *fa,
+	const posix_spawnattr_t *attrp,
+	char *const argv[],
+	char *const envp[])
+{
+	(void)attrp;
+	(void)envp;
+	if (!path || !path[0]) return EINVAL;
+
+	char resolved[1024];
+	if (!runner_resolve_ran_path(path, searchPath, resolved, sizeof(resolved))) {
+		return ENOENT;
+	}
+
+	char childCwd[1024];
+	size_t cwdLen = cstr_len(g_cwd);
+	if (cwdLen >= sizeof(childCwd)) cwdLen = sizeof(childCwd) - 1u;
+	memcpy(childCwd, g_cwd, cwdLen);
+	childCwd[cwdLen] = '\0';
+
+	int outTargetFd = -1;
+	int openedOutFd = -1;
+	int mapFd[8][2];
+	int mapCount = 0;
+
+	if (fa && fa->__actions) {
+		struct runner_fdop *tail = (struct runner_fdop *)fa->__actions;
+		while (tail->next) tail = tail->next;
+		for (struct runner_fdop *op = tail; op != NULL; op = op->prev) {
+			if (op->cmd == RUNNER_FDOP_CHDIR) {
+				char nc[1024];
+				size_t nl = resolve_vfs_path(AT_FDCWD, op->path, nc, sizeof(nc));
+				if (nl > 0 && nl < sizeof(childCwd)) {
+					memcpy(childCwd, nc, nl + 1);
+					cwdLen = nl;
+				}
+			} else if (op->cmd == RUNNER_FDOP_FCHDIR) {
+				if (op->fd >= RUNNER_FD_BASE && op->fd < RUNNER_FD_BASE + RUNNER_MAX_FDS &&
+				    g_fd_paths[op->fd - RUNNER_FD_BASE][0] != '\0') {
+					size_t nl = cstr_len(g_fd_paths[op->fd - RUNNER_FD_BASE]);
+					if (nl < sizeof(childCwd)) {
+						memcpy(childCwd, g_fd_paths[op->fd - RUNNER_FD_BASE], nl + 1);
+						cwdLen = nl;
+					}
+				}
+			} else if (op->cmd == RUNNER_FDOP_OPEN) {
+				int fdNew = open(op->path, op->oflag, op->mode);
+				if (fdNew >= 0) {
+					if (openedOutFd >= RUNNER_FD_BASE) close(openedOutFd);
+					openedOutFd = fdNew;
+					if (mapCount < 8) {
+						mapFd[mapCount][0] = op->fd;
+						mapFd[mapCount][1] = fdNew;
+						++mapCount;
+					}
+				}
+			} else if (op->cmd == RUNNER_FDOP_DUP2) {
+				if (op->fd == 1 || op->fd == 2) {
+					int actualSrc = op->srcfd;
+					for (int k = mapCount - 1; k >= 0; --k) {
+						if (mapFd[k][0] == op->srcfd) { actualSrc = mapFd[k][1]; break; }
+					}
+					if ((op->srcfd == 1 || op->srcfd == 2) && outTargetFd >= 0) {
+						actualSrc = outTargetFd;
+					}
+					outTargetFd = actualSrc;
+				}
+			}
+		}
+	}
+
+	/* Empaquetar argv[1..] como NUL-separado */
+	char *argBuf = NULL;
+	size_t argBytes = 0;
+	if (argv && argv[0]) {
+		for (size_t i = 1; argv[i] != NULL; ++i) {
+			argBytes += cstr_len(argv[i]) + 1u;
+		}
+		if (argBytes > 0) {
+			argBuf = (char *)malloc(argBytes);
+			if (!argBuf) {
+				if (openedOutFd >= RUNNER_FD_BASE) close(openedOutFd);
+				return ENOMEM;
+			}
+			size_t pos = 0;
+			for (size_t i = 1; argv[i] != NULL; ++i) {
+				size_t al = cstr_len(argv[i]);
+				memcpy(argBuf + pos, argv[i], al);
+				argBuf[pos + al] = '\0';
+				pos += al + 1u;
+			}
+		}
+	}
+
+	int64_t vtyH = 0;
+	if (outTargetFd >= 0) {
+		vtyH = rbc_vty_create(120, 36);
+		if (vtyH <= 0) {
+			free(argBuf);
+			if (openedOutFd >= RUNNER_FD_BASE) close(openedOutFd);
+			return EAGAIN;
+		}
+	}
+
+	int64_t procH = rbc_vty_spawn_ran(
+		vtyH,
+		(int64_t)(uintptr_t)resolved,
+		(int64_t)cstr_len(resolved),
+		(int64_t)(uintptr_t)(argBuf ? argBuf : ""),
+		(int64_t)argBytes,
+		(int64_t)(uintptr_t)childCwd,
+		(int64_t)cwdLen);
+	free(argBuf);
+
+	if (procH <= 0) {
+		if (vtyH > 0) rbc_vty_close(vtyH);
+		if (openedOutFd >= RUNNER_FD_BASE) close(openedOutFd);
+		return EPERM;
+	}
+
+	int cslot = -1;
+	for (int i = 0; i < RUNNER_MAX_CHILDREN; ++i) {
+		if (!g_children[i].used) { cslot = i; break; }
+	}
+	if (cslot < 0) {
+		rbc_vty_proc_kill(procH);
+		if (vtyH > 0) rbc_vty_close(vtyH);
+		if (openedOutFd >= RUNNER_FD_BASE) close(openedOutFd);
+		return EAGAIN;
+	}
+
+	g_children[cslot].used        = 1;
+	g_children[cslot].pid         = (pid_t)(1000 + cslot);
+	g_children[cslot].procHandle  = procH;
+	g_children[cslot].vtyHandle   = vtyH;
+	g_children[cslot].outTargetFd = outTargetFd;
+	g_children[cslot].openedOutFd = openedOutFd;
+
+	if (pidp) *pidp = g_children[cslot].pid;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn(
+	pid_t *restrict pid,
+	const char *restrict path,
+	const posix_spawn_file_actions_t *fa,
+	const posix_spawnattr_t *restrict attrp,
+	char *const argv[restrict],
+	char *const envp[restrict])
+{
+	return runner_spawn_impl(pid, path, 0, fa, attrp, argv, envp);
+}
+
+__attribute__((visibility("default")))
+int posix_spawnp(
+	pid_t *restrict pid,
+	const char *restrict file,
+	const posix_spawn_file_actions_t *fa,
+	const posix_spawnattr_t *restrict attrp,
+	char *const argv[restrict],
+	char *const envp[restrict])
+{
+	return runner_spawn_impl(pid, file, 1, fa, attrp, argv, envp);
+}
+
+__attribute__((visibility("default")))
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+	int foundIdx = -1;
+	for (int i = 0; i < RUNNER_MAX_CHILDREN; ++i) {
+		if (!g_children[i].used) continue;
+		if (pid <= 0 || g_children[i].pid == pid) {
+			foundIdx = i;
+			break;
+		}
+	}
+	if (foundIdx < 0) {
+		errno = ECHILD;
+		return -1;
+	}
+
+	struct runner_child_proc *ch = &g_children[foundIdx];
+	pid_t retPid = ch->pid;
+	int64_t rc = 0;
+
+	if (options & WNOHANG) {
+		int64_t p = rbc_vty_proc_poll(ch->procHandle);
+		if (p == 0x100000000LL) return 0;
+		rc = p;
+	} else {
+		for (;;) {
+			int64_t p = rbc_vty_proc_poll(ch->procHandle);
+			if (p != 0x100000000LL) {
+				rc = p;
+				break;
+			}
+			/* Drenar progresivamente mientras el hijo corre para no saturar buffer SHM */
+			if (ch->vtyHandle > 0 && ch->outTargetFd >= 0) {
+				uint8_t tmp[4096];
+				int64_t got = rbc_vty_read_out(ch->vtyHandle, (int64_t)(uintptr_t)tmp, (int64_t)sizeof(tmp));
+				if (got > 0) runner_write_to_fd_or_pipe(ch->outTargetFd, tmp, (size_t)got);
+			}
+			rbc_sys_sleep_ms(5);
+		}
+	}
+
+	if (status) *status = ((int)rc & 0xFF) << 8;
+	runner_drain_and_finish_child(ch, (int)rc);
+	return retPid;
+}
+
+__attribute__((visibility("default")))
+pid_t wait(int *status)
+{
+	return waitpid(-1, status, 0);
+}
+
+__attribute__((visibility("default")))
+FILE *popen(const char *cmd, const char *mode)
+{
+	if (!cmd || !mode) { errno = EINVAL; return NULL; }
+	int isWrite = (mode[0] == 'w');
+	int isRead  = (mode[0] == 'r');
+	if (!isWrite && !isRead) { errno = EINVAL; return NULL; }
+
+	int pslot = -1;
+	for (int i = 0; i < RUNNER_MAX_VTY_PIPES; ++i) {
+		if (!g_vty_pipes[i].used) { pslot = i; break; }
+	}
+	if (pslot < 0) { errno = EMFILE; return NULL; }
+
+	int64_t vtyH = rbc_vty_create(120, 36);
+	if (vtyH <= 0) { errno = EAGAIN; return NULL; }
+
+	size_t cmdLen = cstr_len(cmd);
+	size_t argLen = 3u + cmdLen + 1u;
+	char *argBuf = (char *)malloc(argLen);
+	if (!argBuf) { rbc_vty_close(vtyH); errno = ENOMEM; return NULL; }
+	argBuf[0] = '-';
+	argBuf[1] = 'c';
+	argBuf[2] = '\0';
+	memcpy(argBuf + 3, cmd, cmdLen + 1u);
+
+	const char *rshPath = "/system/bin/rsh.ran";
+	int64_t procH = rbc_vty_spawn_ran(
+		vtyH,
+		(int64_t)(uintptr_t)rshPath,
+		(int64_t)cstr_len(rshPath),
+		(int64_t)(uintptr_t)argBuf,
+		(int64_t)argLen,
+		(int64_t)(uintptr_t)g_cwd,
+		(int64_t)cstr_len(g_cwd));
+	free(argBuf);
+
+	if (procH <= 0) {
+		rbc_vty_close(vtyH);
+		errno = ENOENT;
+		return NULL;
+	}
+
+	g_vty_pipes[pslot].used       = 1;
+	g_vty_pipes[pslot].vtyHandle  = vtyH;
+	g_vty_pipes[pslot].procHandle = procH;
+	g_vty_pipes[pslot].isWrite    = isWrite;
+	g_vty_pipes[pslot].reaped     = 0;
+	g_vty_pipes[pslot].exitCode   = 0;
+
+	int fd = alloc_fd_kind((int64_t)(pslot + 1), isWrite ? O_WRONLY : O_RDONLY, RUNNER_FD_VTY_PIPE, rshPath);
+	if (fd < 0) {
+		rbc_vty_proc_kill(procH);
+		rbc_vty_close(vtyH);
+		memset(&g_vty_pipes[pslot], 0, sizeof(g_vty_pipes[pslot]));
+		errno = -fd;
+		return NULL;
+	}
+
+	FILE *fp = fdopen(fd, isWrite ? "w" : "r");
+	if (!fp) {
+		close(fd);
+		errno = ENOMEM;
+		return NULL;
+	}
+	return fp;
+}
+
+__attribute__((visibility("default")))
+int pclose(FILE *fp)
+{
+	if (!fp) { errno = EINVAL; return -1; }
+	int fd = fileno(fp);
+	if (fd < RUNNER_FD_BASE || fd >= RUNNER_FD_BASE + RUNNER_MAX_FDS ||
+	    g_fd_kind[fd - RUNNER_FD_BASE] != RUNNER_FD_VTY_PIPE) {
+		errno = EBADF;
+		return -1;
+	}
+
+	int slot = fd - RUNNER_FD_BASE;
+	int64_t pIdx = g_fd_handles[slot];
+	/* Evitar que fclose()->close(fd) destruya la entrada antes de recoger el exitCode */
+	g_fd_handles[slot] = 0;
+	g_fd_kind[slot]    = 0;
+	fclose(fp);
+
+	if (pIdx < 1 || pIdx > RUNNER_MAX_VTY_PIPES || !g_vty_pipes[pIdx - 1].used) {
+		return -1;
+	}
+	struct runner_vty_pipe *vp = &g_vty_pipes[pIdx - 1];
+	if (vp->isWrite && vp->vtyHandle > 0) {
+		rbc_vty_close_input(vp->vtyHandle);
+	}
+	int exitCode = vp->exitCode;
+	if (!vp->reaped && vp->procHandle > 0) {
+		int64_t rc = rbc_vty_proc_wait(vp->procHandle, -1);
+		exitCode = (int)rc;
+	}
+	if (vp->vtyHandle > 0) {
+		uint8_t sink[1024];
+		while (rbc_vty_read_out(vp->vtyHandle, (int64_t)(uintptr_t)sink, (int64_t)sizeof(sink)) > 0) {}
+		rbc_vty_close(vp->vtyHandle);
+	}
+	memset(vp, 0, sizeof(*vp));
+	return (exitCode & 0xFF) << 8;
+}
+
+__attribute__((visibility("default")))
+int system(const char *cmd)
+{
+	if (!cmd) return 1;
+	pid_t pid = -1;
+	char *argv_sh[4];
+	argv_sh[0] = (char *)"rsh";
+	argv_sh[1] = (char *)"-c";
+	argv_sh[2] = (char *)cmd;
+	argv_sh[3] = NULL;
+	int err = runner_spawn_impl(&pid, "/system/bin/rsh.ran", 0, NULL, NULL, argv_sh, NULL);
+	if (err != 0) {
+		errno = err;
+		return -1;
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) < 0) return -1;
+	return status;
+}
+
+/* ============================================================================
+ * Dynamic Library Loader (dlopen / dlsym / dlclose / dlerror)
+ * ============================================================================ */
+static char g_dl_err[256];
+static int  g_dl_has_err = 0;
+
+static void set_dl_err(const char *msg)
+{
+	size_t n = cstr_len(msg);
+	if (n >= sizeof(g_dl_err)) n = sizeof(g_dl_err) - 1u;
+	memcpy(g_dl_err, msg, n);
+	g_dl_err[n] = '\0';
+	g_dl_has_err = 1;
+}
+
+__attribute__((visibility("default")))
+void *dlopen(const char *filename, int flags)
+{
+	if (!filename) {
+		g_dl_has_err = 0;
+		return RTLD_DEFAULT;
+	}
+	int64_t h = rbc_dl_open_mem((int64_t)(uintptr_t)filename, (int64_t)cstr_len(filename), (int64_t)flags);
+	if (h <= 0) {
+		if (h == -13)      set_dl_err("dlopen: signature verification failed (unsigned .ldl rejected)");
+		else if (h == -8)  set_dl_err("dlopen: invalid or corrupt .ldl binary");
+		else               set_dl_err("dlopen: shared library not found");
+		return NULL;
+	}
+	g_dl_has_err = 0;
+	return (void *)(uintptr_t)h;
+}
+
+__attribute__((visibility("default")))
+void *dlsym(void *restrict handle, const char *restrict symbol)
+{
+	if (!symbol || !symbol[0]) {
+		set_dl_err("dlsym: empty symbol name");
+		return NULL;
+	}
+	int64_t h = (int64_t)(uintptr_t)handle;
+	int64_t symSlot = rbc_dl_sym_mem(h, (int64_t)(uintptr_t)symbol, (int64_t)cstr_len(symbol));
+	if (symSlot == 0) {
+		set_dl_err("dlsym: undefined symbol");
+		return NULL;
+	}
+	g_dl_has_err = 0;
+	return (void *)(uintptr_t)symSlot;
+}
+
+__attribute__((visibility("default")))
+int dlclose(void *handle)
+{
+	if (!handle) return 0;
+	int64_t rc = rbc_dl_close((int64_t)(uintptr_t)handle);
+	if (rc < 0) {
+		set_dl_err("dlclose: invalid library handle");
+		return -1;
+	}
+	g_dl_has_err = 0;
+	return 0;
+}
+
+__attribute__((visibility("default")))
+char *dlerror(void)
+{
+	if (!g_dl_has_err) return NULL;
+	g_dl_has_err = 0;
+	return g_dl_err;
 }
